@@ -4786,6 +4786,7 @@ uniform float4 turn;
 uniform float4 to_u;
 uniform float4 to_v;
 uniform float4 depth;
+uniform float4 path;
 
 sampler_state depth_sampler {
     Filter   = Point;
@@ -4814,8 +4815,12 @@ float4 PSDepth(VertInOut vert_in) : TARGET
     // On the Puppet's picture: hidden where the avatar is nearer
     float2 uv = float2(dot(float3(c, 1.0), to_u.xyz), dot(float3(c, 1.0), to_v.xyz));
     if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+        // The bolt comes out toward the viewer: its origin's distance at its
+        // start, the front at its target (a body behind its start won't hide it)
+        float2 run = path.zw - path.xy;
+        float t = saturate(dot(c - path.xy, run) / max(dot(run, run), 1.0));
         float d = depth_tex.Sample(depth_sampler, uv).r;
-        if (d < depth.x - depth.y)
+        if (d < depth.x * (1.0 - t) - depth.y)
             discard;
     }
     return color;
@@ -4843,7 +4848,7 @@ technique Solid
 /// Bolts from a Theater Puppet point (2D in 3D), each hidden where its
 /// Puppet's avatar is nearer than its origin. Without its depth (not drawn
 /// yet, or the shader missing): drawn as the others are.
-unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color: *mut c_void, bolts: Vec<(String, f32, f32, Vec<f32>, Vec<f32>)>) {
+unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color: *mut c_void, bolts: Vec<crate::effects::DepthBolt>) {
     if bolts.is_empty() {
         return;
     }
@@ -4855,14 +4860,22 @@ unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color
         return;
     };
     let param = |n: &[u8]| if effect.is_null() { std::ptr::null_mut() } else { unsafe { get_param(effect, n.as_ptr() as *const c_char) } };
-    let (p_color, p_tex, p_quad, p_turn, p_u, p_v, p_depth) =
-        (param(b"color\0"), param(b"depth_tex\0"), param(b"quad\0"), param(b"turn\0"), param(b"to_u\0"), param(b"to_v\0"), param(b"depth\0"));
+    let (p_color, p_tex, p_quad, p_turn, p_u, p_v, p_depth, p_path) = (
+        param(b"color\0"),
+        param(b"depth_tex\0"),
+        param(b"quad\0"),
+        param(b"turn\0"),
+        param(b"to_u\0"),
+        param(b"to_v\0"),
+        param(b"depth\0"),
+        param(b"path\0"),
+    );
     let vec4 = |p: *mut c_void, v: [f32; 4]| {
         if !p.is_null() {
             unsafe { set_val(p, v.as_ptr() as *const c_void, 16) };
         }
     };
-    for (source, depth, bias, core, glow) in bolts {
+    for crate::effects::DepthBolt { source, depth, bias, path, core, glow } in bolts {
         let view = {
             let slots = state.target_slots.read();
             let masks = state.masks.read();
@@ -4891,6 +4904,7 @@ unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color
                     vec4(p_v, [v.to_v[0], v.to_v[1], v.to_v[2], 0.0]);
                 }
                 vec4(p_depth, [depth, bias, 0.0, 0.0]);
+                vec4(p_path, path);
                 vec4(p_quad, [cx, cy, len, h]);
                 vec4(p_turn, [angle.cos(), angle.sin(), 0.0, 0.0]);
                 unsafe {

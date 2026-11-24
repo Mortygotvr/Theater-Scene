@@ -55,6 +55,23 @@ impl EffectKind {
     }
 }
 
+/// A bolt from a Theater Puppet point (2D in 3D), drawn hidden where its
+/// Puppet's avatar is nearer than it
+pub struct DepthBolt {
+    /// The Puppet source
+    pub source: String,
+    /// Its origin's distance from Puppet's camera (metres)
+    pub depth: f32,
+    /// How much nearer the avatar must be to hide it (metres)
+    pub bias: f32,
+    /// Its start and its target on the canvas (x0, y0, x1, y1): it comes out
+    /// toward the viewer, from its origin's distance at the start to the
+    /// front at the target
+    pub path: [f32; 4],
+    pub core: Vec<f32>,
+    pub glow: Vec<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // EffectsManager
 // ---------------------------------------------------------------------------
@@ -321,14 +338,21 @@ impl EffectsManager {
     /// The bolts from a Puppet point: (its Puppet source, its distance, the
     /// bias, its core segments, its glow segments), each drawn with the
     /// avatar's depth (fill_segment_buf_split has the others)
-    pub fn depth_bolts(&self) -> Vec<(String, f32, f32, Vec<f32>, Vec<f32>)> {
+    pub fn depth_bolts(&self) -> Vec<DepthBolt> {
         self.lightning_engines
             .iter()
             .filter_map(|eng| {
                 let depth = eng.depth?;
                 let (mut core, mut glow) = (Vec::new(), Vec::new());
                 eng.fill_segment_buf_split(&mut core, &mut glow);
-                Some((crate::puppet_parts::point_source(&eng.config.origin).to_string(), depth, eng.config.depth_bias, core, glow))
+                Some(DepthBolt {
+                    source: crate::puppet_parts::point_source(&eng.config.origin).to_string(),
+                    depth,
+                    bias: eng.config.depth_bias,
+                    path: [eng.start_x, eng.start_y, eng.target_x, eng.target_y],
+                    core,
+                    glow,
+                })
             })
             .collect()
     }
@@ -439,7 +463,7 @@ mod tests {
         mgr.lightning_engines[0].depth = Some(2.5);
         let bolts = mgr.depth_bolts();
         assert_eq!(bolts.len(), 1);
-        let (source, depth, bias, core, _) = &bolts[0];
+        let DepthBolt { source, depth, bias, core, .. } = &bolts[0];
         assert_eq!((source.as_str(), *depth, *bias), ("Puppet", 2.5, 0.06));
         let (mut plain_core, mut plain_glow) = (Vec::new(), Vec::new());
         mgr.fill_segment_buf_split(&mut plain_core, &mut plain_glow);
