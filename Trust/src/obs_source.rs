@@ -4884,6 +4884,13 @@ unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color
                     unsafe { draw_solid_quad_with(fns, solid, solid_color, cx, cy, len, h, angle, argb) };
                     continue;
                 }
+                // Every segment: OBS clears an effect's params when its technique ends
+                if let Some(v) = view {
+                    unsafe { set_texture(p_tex, v.texture as *mut c_void) };
+                    vec4(p_u, [v.to_u[0], v.to_u[1], v.to_u[2], 0.0]);
+                    vec4(p_v, [v.to_v[0], v.to_v[1], v.to_v[2], 0.0]);
+                }
+                vec4(p_depth, [depth, bias, 0.0, 0.0]);
                 vec4(p_quad, [cx, cy, len, h]);
                 vec4(p_turn, [angle.cos(), angle.sin(), 0.0, 0.0]);
                 unsafe {
@@ -4906,12 +4913,6 @@ unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color
             }
         };
         let with_depth = !effect.is_null() && view.is_some();
-        if let Some(v) = view.filter(|_| with_depth) {
-            unsafe { set_texture(p_tex, v.texture as *mut c_void) };
-            vec4(p_u, [v.to_u[0], v.to_u[1], v.to_u[2], 0.0]);
-            vec4(p_v, [v.to_v[0], v.to_v[1], v.to_v[2], 0.0]);
-            vec4(p_depth, [depth, bias, 0.0, 0.0]);
-        }
         segments(&core, with_depth);
         if !glow.is_empty() {
             if let Some(blend_func) = fns.gs_blend_function {
@@ -4921,9 +4922,6 @@ unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color
             if let Some(blend_func) = fns.gs_blend_function {
                 unsafe { blend_func(4, 5) };
             }
-        }
-        if with_depth {
-            unsafe { set_texture(p_tex, std::ptr::null_mut()) };
         }
     }
 }
