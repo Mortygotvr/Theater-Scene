@@ -219,6 +219,14 @@ pub struct RedeemConfig {
         deserialize_with = "deserialize_light_spawn"
     )]
     pub light_spawn: Option<String>,
+    /// Lightning from a Theater Puppet point (Strike Origin "puppet"):
+    /// "Puppet:right_palm" (or "right_palm": the first Puppet); the bolt
+    /// follows it, hidden where the avatar is nearer (2D in 3D)
+    #[serde(rename = "origin", default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// How much nearer the avatar must be to hide it (metres; the hand's thickness)
+    #[serde(rename = "depthBias", default, skip_serializing_if = "Option::is_none")]
+    pub depth_bias: Option<f32>,
     /// Flamethrower ("grid" stream mode) origin ("tc"/"tl"/"tr"/"ml"/"mr") —
     /// where the fire shoots FROM. Unused in "top" (campfire) mode.
     #[serde(rename = "fireSpawn", default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +399,8 @@ impl Default for RedeemConfig {
             enable_impact: Some(true),
             impact_size: Some(1.0),
             light_spawn: Some("tc".to_string()),
+            origin: None,
+            depth_bias: None,
             fire_spawn: Some("tc".to_string()),
             mask_penetration: Some(0.0),
             offset_y: Some(0.0),
@@ -6504,6 +6514,7 @@ impl StudioApp {
                                                         "tr" => "Top Right",
                                                         "ml" => "Left Side",
                                                         "mr" => "Right Side",
+                                                        "puppet" => "🎭 A Puppet's point",
                                                         _ => "Top Center",
                                                     };
                                                     egui::ComboBox::from_id_salt("light_spawn_combo")
@@ -6515,14 +6526,86 @@ impl StudioApp {
                                                                 ("tr", "Top Right"),
                                                                 ("ml", "Left Side"),
                                                                 ("mr", "Right Side"),
+                                                                ("puppet", "🎭 A Puppet's point (palm, head…)"),
                                                             ] {
                                                                 if ui.selectable_label(cur_sp == val, lbl).clicked() {
                                                                     item.config.light_spawn = Some(val.to_string());
+                                                                    if val == "puppet" {
+                                                                        if item.config.origin.is_none() {
+                                                                            item.config.origin = Some("right_palm".into());
+                                                                        }
+                                                                    } else {
+                                                                        item.config.origin = None;
+                                                                        item.config.depth_bias = None;
+                                                                    }
                                                                     item.is_dirty = true;
                                                                 }
                                                             }
                                                         });
                                                 });
+                                                // From a Puppet's point: which Puppet, which point, the depth bias
+                                                if item.config.light_spawn.as_deref() == Some("puppet") {
+                                                    let origin = item.config.origin.clone().unwrap_or_else(|| "right_palm".into());
+                                                    let (puppet, point) = match origin.rsplit_once(':') {
+                                                        Some((s, p)) => (s.to_string(), p.to_string()),
+                                                        None => (String::new(), origin.clone()),
+                                                    };
+                                                    let puppets: Vec<String> = crate::state::get_state()
+                                                        .studio_sources
+                                                        .read()
+                                                        .iter()
+                                                        .map(|s| s.name.clone())
+                                                        .collect::<Vec<_>>()
+                                                        .into_iter()
+                                                        .filter(|n| crate::puppet_parts::is_puppet(n))
+                                                        .collect();
+                                                    let mut new_puppet = puppet.clone();
+                                                    let mut new_point = point.clone();
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("    🎭 Puppet:");
+                                                        egui::ComboBox::from_id_salt("light_origin_puppet")
+                                                            .selected_text(if puppet.is_empty() { "(the first Puppet)".to_string() } else { puppet.clone() })
+                                                            .show_ui(ui, |ui| {
+                                                                if ui.selectable_label(puppet.is_empty(), "(the first Puppet)").clicked() {
+                                                                    new_puppet = String::new();
+                                                                }
+                                                                for n in &puppets {
+                                                                    if ui.selectable_label(&puppet == n, n).clicked() {
+                                                                        new_puppet = n.clone();
+                                                                    }
+                                                                }
+                                                            });
+                                                    });
+                                                    const POINTS: [(&str, &str); 6] = [
+                                                        ("right_palm", "Right palm"),
+                                                        ("left_palm", "Left palm"),
+                                                        ("Head", "Head"),
+                                                        ("RightHandIndex4", "Right index fingertip"),
+                                                        ("LeftHandIndex4", "Left index fingertip"),
+                                                        ("Spine2", "Chest"),
+                                                    ];
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("    📍 Point:");
+                                                        let shown = POINTS.iter().find(|(v, _)| *v == point).map_or(point.clone(), |(_, l)| l.to_string());
+                                                        egui::ComboBox::from_id_salt("light_origin_point").selected_text(shown).show_ui(ui, |ui| {
+                                                            for (v, l) in POINTS {
+                                                                if ui.selectable_label(point == v, l).clicked() {
+                                                                    new_point = v.to_string();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                    if new_puppet != puppet || new_point != point {
+                                                        item.config.origin = Some(if new_puppet.is_empty() { new_point } else { format!("{new_puppet}:{new_point}") });
+                                                        item.is_dirty = true;
+                                                    }
+                                                    let mut bias_cm = item.config.depth_bias.unwrap_or(0.04) * 100.0;
+                                                    if ui.add(egui::Slider::new(&mut bias_cm, 0.0..=15.0).text("cm: depth bias (the avatar hides the bolt where it's this much nearer than the point)")).changed() {
+                                                        item.config.depth_bias = Some(bias_cm / 100.0);
+                                                        item.is_dirty = true;
+                                                    }
+                                                    ui.label(egui::RichText::new("The bolt starts at that point and follows it; fingers in front of it hide it, the body behind is covered by it.").small().italics().color(Color32::from_rgb(148, 163, 184)));
+                                                }
                                             });
                                     }
                                     "reaction" => {
@@ -7862,6 +7945,20 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
                 "ml" => (-50.0,            canvas_h * 0.5),
                 "mr" => (canvas_w + 50.0,  canvas_h * 0.5),
                 _    => (center_x,         -50.0),  // "tc" default: top-center
+            };
+            // From a Puppet's point (2D in 3D): it starts there (and follows it)
+            let (spawn_x, spawn_y) = if cfg.origin.is_empty() {
+                (spawn_x, spawn_y)
+            } else {
+                let slots = state.target_slots.read().clone();
+                let masks = state.masks.read();
+                match crate::puppet_parts::point(&cfg.origin, &slots, &masks) {
+                    Some((x, y, _)) => (x, y),
+                    None => {
+                        crate::obs_source::trust_log(&format!("[Trust] ⚡ No Puppet point \"{}\" (is the Puppet on screen?): from the top", cfg.origin));
+                        (spawn_x, spawn_y)
+                    }
+                }
             };
 
             state.effects.write().spawn_lightning(spawn_x, spawn_y, center_x, center_y, target_source_name.clone(), cfg);
@@ -9304,6 +9401,26 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
         let uri = res.unwrap();
         assert!(uri.starts_with("data:image/png;base64,"));
         let _ = std::fs::remove_file(test_file);
+    }
+
+    /// A lightning redeem from a Puppet's point: saved and read back with
+    /// it, and fired, its bolt keeps the point (Scene follows it, hidden
+    /// behind the avatar). No Puppet here: it starts from the top meanwhile.
+    #[test]
+    fn a_lightning_redeem_from_a_puppet_point() {
+        let json = r#"{"name": "Palm Bolt", "type": "webgl-lightning", "target": "Image", "lightSpawn": "puppet", "origin": "Puppet:right_palm", "depthBias": 0.06, "duration": 60000}"#;
+        let cfg: RedeemConfig = serde_json::from_str(json).unwrap();
+        assert_eq!((cfg.light_spawn.as_deref(), cfg.origin.as_deref(), cfg.depth_bias), (Some("puppet"), Some("Puppet:right_palm"), Some(0.06)));
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!((back["origin"].as_str(), back["depthBias"].as_f64().map(|v| (v * 100.0).round())), (Some("Puppet:right_palm"), Some(6.0)));
+        // Other origins say nothing of it
+        let plain = serde_json::to_value(RedeemConfig::default()).unwrap();
+        assert!(plain.get("origin").is_none() && plain.get("depthBias").is_none());
+        let before = get_state().effects.read().lightning_engines.len();
+        assert!(dispatch_test_redeem_json(json));
+        let effects = get_state().effects.read();
+        let bolt = effects.lightning_engines.get(before).expect("no bolt");
+        assert_eq!((bolt.config.origin.as_str(), bolt.config.depth_bias), ("Puppet:right_palm", 0.06));
     }
 
     #[test]
