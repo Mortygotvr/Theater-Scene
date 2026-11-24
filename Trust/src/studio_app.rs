@@ -2446,6 +2446,15 @@ fn is_360_yaw(filter_id: &str, key: &str) -> bool {
     filter_id.contains("360") && matches!(key, "pan" | "rot_pan" | "m_pan" | "x_offset")
 }
 
+/// A Theater Puppet Camera's spin set to 0 (stopped): written at once, not
+/// eased down. Eased, it kept turning slower and slower through the move and
+/// only then went back to its angle; at once, Puppet's own one-second return
+/// starts right away (several Puppets stopped together settle together).
+/// Spinning up stays eased.
+fn stops_at_once(filter_id: &str, key: &str, target: f64) -> bool {
+    filter_id == "theater_puppet_camera_filter" && key == "spin" && target == 0.0
+}
+
 /// This tick's writes to one filter of a pose move: numeric settings eased
 /// from where they were when the move began, other settings set right away
 /// (a filter that wasn't there when it began gets the pose's settings at the
@@ -2475,7 +2484,7 @@ fn filter_settings_step(
             writes.insert(key.clone(), t_v.clone());
             continue;
         };
-        let value = if progress >= 1.0 {
+        let value = if progress >= 1.0 || stops_at_once(filter_id, key, t) {
             t_v.clone()
         } else if is_360_yaw(filter_id, key) {
             let turn = (t - s + 180.0).rem_euclid(360.0) - 180.0;
@@ -8386,6 +8395,14 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
         assert_eq!(mid["scale_x"], serde_json::json!(0.0));
         // Other filters' "pan" isn't a 360 direction
         let other = filter_settings_step("some_filter", Some(&start), &target, 0.5);
+        // A Puppet Camera's spin stopped: 0 at once; spun up: eased
+        let spinning = serde_json::json!({"spin": 90.0, "zoom": 1.0});
+        let stopped = serde_json::json!({"spin": 0.0, "zoom": 2.0});
+        let w = filter_settings_step("theater_puppet_camera_filter", spinning.as_object(), stopped.as_object().unwrap(), 0.1);
+        assert_eq!(w.get("spin").and_then(|v| v.as_f64()), Some(0.0), "the spin stopped at once");
+        assert!((w.get("zoom").and_then(|v| v.as_f64()).unwrap() - 1.1).abs() < 1e-6, "the zoom still eased");
+        let w = filter_settings_step("theater_puppet_camera_filter", stopped.as_object(), spinning.as_object().unwrap(), 0.5);
+        assert!((w.get("spin").and_then(|v| v.as_f64()).unwrap() - 45.0).abs() < 1e-6, "spinning up eased");
         assert_eq!(other["pan"], serde_json::json!(0.0));
         let end = filter_settings_step("theatre_360_layer_filter", Some(&start), &target, 1.0);
         assert_eq!(end["pan"], serde_json::json!(-170.0));
