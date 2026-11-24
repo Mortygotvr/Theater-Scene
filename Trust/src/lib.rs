@@ -1637,6 +1637,14 @@ pub extern "C" fn trust_effect_spawn(
         }
         EffectKind::Lightning => {
             let config = LightningConfig::from_json_map(&json_map);
+            // From a Puppet point (2D in 3D): it starts there
+            let (start_x, start_y) = if config.origin.is_empty() {
+                (start_x, start_y)
+            } else {
+                let slots = get_state().target_slots.read();
+                let masks = get_state().masks.read();
+                crate::puppet_parts::point(&config.origin, &slots, &masks).map_or((start_x, start_y), |(x, y, _)| (x, y))
+            };
             // Ray-march to find first contact with alpha mask surface / perimeter
             let (tx, ty) = {
                 let slots = get_state().target_slots.read();

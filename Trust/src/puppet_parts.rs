@@ -294,3 +294,96 @@ mod tests {
         assert!((mx - 370.0).abs() < 0.01 && (my - 320.0).abs() < 0.01, "{mx}, {my}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 2D in 3D: a Puppet's points (a bolt from the palm) and its depth (the
+// fingers in front of the bolt, the body behind it)
+
+/// A Puppet point named `spec` ("Puppet:right_palm", or "right_palm" for the
+/// first Puppet; any bone too: "Head", "LeftHandIndex4"…) on the canvas, and
+/// how far it is from Puppet's camera (metres). None: no such Puppet or point.
+pub fn point(spec: &str, slots: &HashMap<usize, String>, masks: &HashMap<String, CollisionMask>) -> Option<(f32, f32, f32)> {
+    let (source, name) = spec.rsplit_once(':').unwrap_or(("", spec));
+    let json = crate::obs_procs::puppet_points(source.trim())?;
+    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let real = v.get("source")?.as_str()?.to_string();
+    let (w, h) = (v.get("width")?.as_f64()? as f32, v.get("height")?.as_f64()? as f32);
+    let p = v.get("points")?.get(name.trim())?.as_array()?;
+    let (px, py, depth) = (p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32, p.get(2)?.as_f64()? as f32);
+    let (_, mask) = crate::resolve_target_mask(&real, slots, masks)?;
+    let (lx, ly) = (px * mask.width as f32 / w.max(1.0), py * mask.height as f32 / h.max(1.0));
+    let (x, y) = mask.local_to_world(lx, ly);
+    Some((x, y, depth))
+}
+
+/// The Puppet source a point names ("" the first one)
+pub fn point_source(spec: &str) -> &str {
+    spec.rsplit_once(':').map_or("", |(s, _)| s.trim())
+}
+
+/// A Puppet's depth, ready to test a canvas point against: its texture
+/// (gs_texture_t*), and the canvas to its picture (u = dot((x, y, 1), to_u))
+#[derive(Clone, Copy, Debug)]
+pub struct DepthView {
+    pub texture: usize,
+    pub to_u: [f32; 3],
+    pub to_v: [f32; 3],
+}
+
+/// `source`'s depth now (asking keeps Puppet drawing it); None until it's
+/// drawn, or when it isn't a Puppet on screen. The graphics thread, this frame.
+pub fn depth_view(source: &str, slots: &HashMap<usize, String>, masks: &HashMap<String, CollisionMask>) -> Option<DepthView> {
+    let json = crate::obs_procs::puppet_depth(source)?;
+    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let texture = v.get("texture")?.as_u64()? as usize;
+    if texture == 0 {
+        return None;
+    }
+    let real = v.get("source")?.as_str()?.to_string();
+    let (_, mask) = crate::resolve_target_mask(&real, slots, masks)?;
+    let (mw, mh) = (mask.width as f32, mask.height as f32);
+    let o = mask.local_to_world(0.0, 0.0);
+    let a = mask.local_to_world(mw, 0.0);
+    let b = mask.local_to_world(0.0, mh);
+    affine_to_uv(o, a, b).map(|(to_u, to_v)| DepthView { texture, to_u, to_v })
+}
+
+/// The canvas to a picture whose corners are `o` (top left), `a` (top
+/// right), `b` (bottom left) on it: u and v rows, (x, y, 1) dotted
+fn affine_to_uv(o: (f32, f32), a: (f32, f32), b: (f32, f32)) -> Option<([f32; 3], [f32; 3])> {
+    let (ux, uy) = (a.0 - o.0, a.1 - o.1);
+    let (vx, vy) = (b.0 - o.0, b.1 - o.1);
+    let det = ux * vy - uy * vx;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    // [u v] = inverse([U V]) (p - o)
+    let (i00, i01, i10, i11) = (vy / det, -vx / det, -uy / det, ux / det);
+    Some(([i00, i01, -(i00 * o.0 + i01 * o.1)], [i10, i11, -(i10 * o.0 + i11 * o.1)]))
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    /// A picture at (100, 50), 400 x 200 on the canvas, turned or not: its
+    /// corners and middle land on uv 0, 1 and 0.5
+    #[test]
+    fn the_canvas_maps_onto_the_puppets_picture() {
+        let (u, v) = affine_to_uv((100.0, 50.0), (500.0, 50.0), (100.0, 250.0)).unwrap();
+        let at = |x: f32, y: f32| (u[0] * x + u[1] * y + u[2], v[0] * x + v[1] * y + v[2]);
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+        assert!(near(at(100.0, 50.0), (0.0, 0.0)) && near(at(500.0, 250.0), (1.0, 1.0)) && near(at(300.0, 150.0), (0.5, 0.5)));
+        // Turned a quarter: its top runs down the canvas
+        let (u, v) = affine_to_uv((300.0, 100.0), (300.0, 500.0), (100.0, 100.0)).unwrap();
+        let at = |x: f32, y: f32| (u[0] * x + u[1] * y + u[2], v[0] * x + v[1] * y + v[2]);
+        assert!(near(at(300.0, 500.0), (1.0, 0.0)) && near(at(100.0, 100.0), (0.0, 1.0)));
+    }
+
+    #[test]
+    fn a_points_source_is_before_its_last_colon() {
+        assert_eq!(point_source("Puppet:right_palm"), "Puppet");
+        assert_eq!(point_source("right_palm"), "");
+        assert_eq!(point_source("My: Puppet:Head"), "My: Puppet");
+    }
+}

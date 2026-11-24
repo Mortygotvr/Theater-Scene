@@ -3221,6 +3221,8 @@ pub(crate) fn hits_array_len(shader: &str) -> Option<usize> {
 /// Compiled `filters/metaball.effect`, hot-reloaded if the file on disk changes.
 static METABALL_EFFECT: parking_lot::Mutex<Option<(usize, std::time::SystemTime)>> = parking_lot::Mutex::new(None);
 static SPRITE_ALPHA_EFFECT: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+/// The solid quad hidden where a Theater Puppet is nearer (2D in 3D)
+static DEPTH_SOLID_EFFECT: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
 
 /// Offscreen render target the fluid particles' round influence sprites are
 /// additively accumulated into (canvas-sized, reset every frame) before the
@@ -4763,6 +4765,169 @@ technique Draw
     effect
 }
 
+/// A solid quad hidden where a Theater Puppet's avatar is nearer than it
+/// (2D in 3D: a bolt from the palm behind the curled fingers, over the body).
+/// Its parameters: color, the quad on the canvas (centre, size, turn), the
+/// canvas to the Puppet's picture, its depth texture, and its own distance.
+unsafe fn get_or_create_depth_solid_effect(fns: &ObsGraphicsFns) -> *mut c_void {
+    {
+        let cache = DEPTH_SOLID_EFFECT.lock();
+        if let Some(&ptr) = cache.as_ref() {
+            return ptr as *mut c_void;
+        }
+    }
+    let Some(create) = fns.gs_effect_create else { return std::ptr::null_mut(); };
+    let source = "
+uniform float4x4 ViewProj;
+uniform float4 color = {1.0, 1.0, 1.0, 1.0};
+uniform texture2d depth_tex;
+uniform float4 quad;
+uniform float4 turn;
+uniform float4 to_u;
+uniform float4 to_v;
+uniform float4 depth;
+
+sampler_state depth_sampler {
+    Filter   = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertInOut {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+    VertInOut vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv  = vert_in.uv;
+    return vert_out;
+}
+
+float4 PSDepth(VertInOut vert_in) : TARGET
+{
+    // This pixel on the canvas: the quad's centre, size and turn
+    float2 l = (vert_in.uv - 0.5) * quad.zw;
+    float2 c = quad.xy + float2(l.x * turn.x - l.y * turn.y, l.x * turn.y + l.y * turn.x);
+    // On the Puppet's picture: hidden where the avatar is nearer
+    float2 uv = float2(dot(float3(c, 1.0), to_u.xyz), dot(float3(c, 1.0), to_v.xyz));
+    if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+        float d = depth_tex.Sample(depth_sampler, uv).r;
+        if (d < depth.x - depth.y)
+            discard;
+    }
+    return color;
+}
+
+technique Solid
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSDepth(vert_in);
+    }
+}
+";
+    let Ok(c_source) = std::ffi::CString::new(source) else { return std::ptr::null_mut(); };
+    let effect = unsafe { create(c_source.as_ptr(), std::ptr::null(), std::ptr::null_mut()) };
+    if effect.is_null() {
+        crate::obs_source::trust_log("[Trust] ⚠️ The 2D-in-3D depth shader didn't compile: bolts from a Puppet point are drawn without it");
+        return std::ptr::null_mut();
+    }
+    *DEPTH_SOLID_EFFECT.lock() = Some(effect as usize);
+    effect
+}
+
+/// Bolts from a Theater Puppet point (2D in 3D), each hidden where its
+/// Puppet's avatar is nearer than its origin. Without its depth (not drawn
+/// yet, or the shader missing): drawn as the others are.
+unsafe fn draw_depth_bolts(fns: &ObsGraphicsFns, solid: *mut c_void, solid_color: *mut c_void, bolts: Vec<(String, f32, f32, Vec<f32>, Vec<f32>)>) {
+    if bolts.is_empty() {
+        return;
+    }
+    let state = crate::state::get_state();
+    let effect = unsafe { get_or_create_depth_solid_effect(fns) };
+    let (Some(get_param), Some(set_val), Some(set_texture), Some(set_color), Some(draw_sprite)) =
+        (fns.gs_effect_get_param_by_name, fns.gs_effect_set_val, fns.gs_effect_set_texture, fns.gs_effect_set_color, fns.gs_draw_sprite)
+    else {
+        return;
+    };
+    let param = |n: &[u8]| if effect.is_null() { std::ptr::null_mut() } else { unsafe { get_param(effect, n.as_ptr() as *const c_char) } };
+    let (p_color, p_tex, p_quad, p_turn, p_u, p_v, p_depth) =
+        (param(b"color\0"), param(b"depth_tex\0"), param(b"quad\0"), param(b"turn\0"), param(b"to_u\0"), param(b"to_v\0"), param(b"depth\0"));
+    let vec4 = |p: *mut c_void, v: [f32; 4]| {
+        if !p.is_null() {
+            unsafe { set_val(p, v.as_ptr() as *const c_void, 16) };
+        }
+    };
+    for (source, depth, bias, core, glow) in bolts {
+        let view = {
+            let slots = state.target_slots.read();
+            let masks = state.masks.read();
+            crate::puppet_parts::depth_view(&source, &slots, &masks)
+        };
+        let segments = |buf: &[f32], with_depth: bool| {
+            for chunk in buf.chunks_exact(9) {
+                let (x1, y1, x2, y2) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+                let (r, g, b, a, w) = (chunk[4], chunk[5], chunk[6], chunk[7], chunk[8]);
+                if a <= 0.02 {
+                    continue;
+                }
+                let (dx, dy) = (x2 - x1, y2 - y1);
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let angle = dy.atan2(dx);
+                let (cx, cy, h) = ((x1 + x2) * 0.5, (y1 + y2) * 0.5, w.max(1.5));
+                let argb = pack_argb(r, g, b, a);
+                if !with_depth {
+                    unsafe { draw_solid_quad_with(fns, solid, solid_color, cx, cy, len, h, angle, argb) };
+                    continue;
+                }
+                vec4(p_quad, [cx, cy, len, h]);
+                vec4(p_turn, [angle.cos(), angle.sin(), 0.0, 0.0]);
+                unsafe {
+                    set_color(p_color, argb);
+                    (fns.gs_matrix_push)();
+                    if let Some(translate) = fns.gs_matrix_translate3f {
+                        translate(cx, cy, 0.0);
+                    }
+                    if let Some(rotaa) = fns.gs_matrix_rotaa4f {
+                        rotaa(0.0, 0.0, 1.0, angle);
+                    }
+                    if let Some(translate) = fns.gs_matrix_translate3f {
+                        translate(-len * 0.5, -h * 0.5, 0.0);
+                    }
+                    while (fns.gs_effect_loop)(effect, b"Solid\0".as_ptr() as *const c_char) {
+                        draw_sprite(std::ptr::null_mut(), 0, len.max(1.0) as u32, h.max(1.0) as u32);
+                    }
+                    (fns.gs_matrix_pop)();
+                }
+            }
+        };
+        let with_depth = !effect.is_null() && view.is_some();
+        if let Some(v) = view.filter(|_| with_depth) {
+            unsafe { set_texture(p_tex, v.texture as *mut c_void) };
+            vec4(p_u, [v.to_u[0], v.to_u[1], v.to_u[2], 0.0]);
+            vec4(p_v, [v.to_v[0], v.to_v[1], v.to_v[2], 0.0]);
+            vec4(p_depth, [depth, bias, 0.0, 0.0]);
+        }
+        segments(&core, with_depth);
+        if !glow.is_empty() {
+            if let Some(blend_func) = fns.gs_blend_function {
+                unsafe { blend_func(4, 1) }; // additive bloom, as the others
+            }
+            segments(&glow, with_depth);
+            if let Some(blend_func) = fns.gs_blend_function {
+                unsafe { blend_func(4, 5) };
+            }
+        }
+        if with_depth {
+            unsafe { set_texture(p_tex, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// Like `draw_glow_sprite`, but lets the (round, soft-gradient) glow texture be
 /// stretched into a non-uniform oval, rotated, and faded by alpha.
 unsafe fn draw_glow_sprite_ex(fns: &ObsGraphicsFns, tex: *mut c_void, x: f32, y: f32, w: f32, h: f32, angle_rad: f32, alpha: f32) {
@@ -5352,6 +5517,9 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
             unsafe { blend_func(4, 5); } // restore GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA
         }
     }
+    // Bolts from a Theater Puppet point (2D in 3D): hidden where the avatar is nearer
+    let depth_bolts = state.effects.read().depth_bolts();
+    unsafe { draw_depth_bolts(fns, effect, color_param, depth_bolts) };
 
     // 3. Lightning impact flash: a genuinely round, gradually-fading radial glow
     // (texture-based gradient) instead of hard-edged concentric squares/rings.

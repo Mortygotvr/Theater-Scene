@@ -181,6 +181,34 @@ pub fn call_proc_json(name: &str, args: &str) -> Option<String> {
 
 const PUPPET_PARTS: &CStr = c"theater_puppet_parts";
 const PUPPET_PART_AT: &CStr = c"theater_puppet_part_at";
+const PUPPET_POINTS: &CStr = c"theater_puppet_points";
+const PUPPET_DEPTH: &CStr = c"theater_puppet_depth";
+
+/// A Theater Puppet procedure taking `source` and giving back `json` (None
+/// when Puppet isn't there, or has nothing)
+fn puppet_json(proc_name: &CStr, source: &str) -> Option<String> {
+    let obs = obs()?;
+    let mut cd = Calldata { stack: std::ptr::null_mut(), size: 0, capacity: 0, fixed: false };
+    set_string(obs, &mut cd, c"source", source);
+    let called = unsafe { (obs.proc_handler_call)(obs.proc_handler, proc_name.as_ptr(), &mut cd) };
+    let json = called.then(|| get_string(obs, &mut cd, c"json"));
+    if !cd.stack.is_null() {
+        unsafe { (obs.bfree)(cd.stack as *mut c_void) };
+    }
+    json.filter(|j| j.len() > 2)
+}
+
+/// Theater Puppet's `theater_puppet_points`: where its bones and palms are on
+/// the source `source` ("" the first Puppet), its pixels, and how far (metres)
+pub fn puppet_points(source: &str) -> Option<String> {
+    puppet_json(PUPPET_POINTS, source)
+}
+
+/// Theater Puppet's `theater_puppet_depth`: its depth texture (asking keeps
+/// it drawn); use it the frame it's asked for, on the graphics thread
+pub fn puppet_depth(source: &str) -> Option<String> {
+    puppet_json(PUPPET_DEPTH, source)
+}
 const IMPACT_DECL: &CStr = c"void theater_scene_impact(string source, string part, float x, float y, float force)";
 const IMPACT: &CStr = c"theater_scene_impact";
 

@@ -171,6 +171,14 @@ impl EffectsManager {
             eng.step(dt_ms, canvas_w, canvas_h, hitboxes, slots, masks);
         }
         for eng in &mut self.lightning_engines {
+            // From a Puppet point: where it is now (it follows the hand)
+            if !eng.config.origin.is_empty() {
+                if let Some((x, y, d)) = crate::puppet_parts::point(&eng.config.origin, slots, masks) {
+                    eng.start_x = x;
+                    eng.start_y = y;
+                    eng.depth = Some(d);
+                }
+            }
             let hb_opt = crate::resolve_target_hitbox(&eng.target_name, slots, hitboxes).map(|(_, hb)| hb);
             let mask_opt = crate::resolve_target_mask(&eng.target_name, slots, masks).map(|(_, m)| m);
             let (center_x, center_y) = if let Some(hb) = &hb_opt {
@@ -304,8 +312,25 @@ impl EffectsManager {
     /// duplicates so the glow can be composited additively (real bloom).
     pub fn fill_segment_buf_split(&self, core_buf: &mut Vec<f32>, glow_buf: &mut Vec<f32>) {
         for eng in &self.lightning_engines {
-            eng.fill_segment_buf_split(core_buf, glow_buf);
+            if eng.depth.is_none() {
+                eng.fill_segment_buf_split(core_buf, glow_buf);
+            }
         }
+    }
+
+    /// The bolts from a Puppet point: (its Puppet source, its distance, the
+    /// bias, its core segments, its glow segments), each drawn with the
+    /// avatar's depth (fill_segment_buf_split has the others)
+    pub fn depth_bolts(&self) -> Vec<(String, f32, f32, Vec<f32>, Vec<f32>)> {
+        self.lightning_engines
+            .iter()
+            .filter_map(|eng| {
+                let depth = eng.depth?;
+                let (mut core, mut glow) = (Vec::new(), Vec::new());
+                eng.fill_segment_buf_split(&mut core, &mut glow);
+                Some((crate::puppet_parts::point_source(&eng.config.origin).to_string(), depth, eng.config.depth_bias, core, glow))
+            })
+            .collect()
     }
 
     /// Fill flat buffer for active lightning strike impact flashes:
@@ -393,6 +418,36 @@ mod tests {
 
     fn dummy_hitboxes() -> HashMap<String, Hitbox> {
         HashMap::new()
+    }
+
+    /// 2D in 3D: a bolt from a Puppet point ("origin") reads its options;
+    /// once its origin's depth is known it's drawn with the avatar's depth
+    /// (depth_bolts), not with the others
+    #[test]
+    fn a_bolt_from_a_puppet_point_is_drawn_with_its_depth() {
+        let m: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_str(r#"{"origin": "Puppet:right_palm", "depthBias": 0.06, "duration": 2000}"#).unwrap();
+        let config = LightningConfig::from_json_map(&m);
+        assert_eq!((config.origin.as_str(), config.depth_bias), ("Puppet:right_palm", 0.06));
+        assert_eq!(LightningConfig::default().origin, "");
+        let mut mgr = EffectsManager::new();
+        mgr.spawn_lightning(100.0, 100.0, 600.0, 400.0, "avatar".into(), config);
+        mgr.spawn_lightning(0.0, 0.0, 500.0, 500.0, "avatar".into(), LightningConfig::default());
+        mgr.step(16.0, 1920.0, 1080.0, &dummy_hitboxes(), &HashMap::new(), &HashMap::new());
+        // No Puppet here: its depth unknown, drawn as the others
+        assert!(mgr.depth_bolts().is_empty());
+        mgr.lightning_engines[0].depth = Some(2.5);
+        let bolts = mgr.depth_bolts();
+        assert_eq!(bolts.len(), 1);
+        let (source, depth, bias, core, _) = &bolts[0];
+        assert_eq!((source.as_str(), *depth, *bias), ("Puppet", 2.5, 0.06));
+        let (mut plain_core, mut plain_glow) = (Vec::new(), Vec::new());
+        mgr.fill_segment_buf_split(&mut plain_core, &mut plain_glow);
+        let (mut all_core, mut all_glow) = (Vec::new(), Vec::new());
+        for e in &mgr.lightning_engines {
+            e.fill_segment_buf_split(&mut all_core, &mut all_glow);
+        }
+        assert_eq!(plain_core.len() + core.len(), all_core.len(), "each bolt drawn once");
     }
 
     #[test]

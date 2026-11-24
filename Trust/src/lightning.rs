@@ -49,6 +49,13 @@ pub struct LightningConfig {
     pub shake: crate::physics::ShakeConfig,
     /// Optional avatar reaction fired when the strike is triggered (see `shake` above).
     pub impact_reaction: crate::physics::ImpactReactionConfig,
+    /// 2D in 3D: it starts from a Theater Puppet point ("Puppet:right_palm",
+    /// "right_palm" for the first Puppet, any bone), followed every frame, and
+    /// the avatar hides it where it's nearer than that point ("" none)
+    pub origin: String,
+    /// How much nearer the avatar must be to hide it (metres): the hand's
+    /// own thickness around its palm point
+    pub depth_bias: f32,
 }
 
 impl Default for LightningConfig {
@@ -73,6 +80,8 @@ impl Default for LightningConfig {
             impact_size: 1.0,
             shake: crate::physics::ShakeConfig::default(),
             impact_reaction: crate::physics::ImpactReactionConfig::default(),
+            origin: String::new(),
+            depth_bias: 0.04,
         }
     }
 }
@@ -103,6 +112,8 @@ impl LightningConfig {
         c.glow_color = c.color;
         c.shake = crate::physics::parse_shake_config(m);
         c.impact_reaction = crate::physics::ImpactReactionConfig::parse(m.get("impactReactions"));
+        if let Some(v) = m.get("origin").and_then(|v| v.as_str()) { c.origin = v.trim().to_string(); }
+        if let Some(v) = m.get("depthBias").and_then(|v| v.as_f64()) { c.depth_bias = (v as f32).clamp(0.0, 2.0); }
         c
     }
 }
@@ -133,6 +144,9 @@ pub struct LightningEngine {
     pub target_x: f32,
     pub target_y: f32,
     pub target_name: String,
+    /// Its origin's distance from Puppet's camera (metres), once found: the
+    /// avatar hides it where it's nearer (config.origin)
+    pub depth: Option<f32>,
 
     pub elapsed_ms: f32,
     pub dead: bool,
@@ -176,6 +190,7 @@ impl LightningEngine {
             target_x,
             target_y,
             target_name,
+            depth: None,
             elapsed_ms: 0.0,
             dead: false,
             segments: Vec::new(),
