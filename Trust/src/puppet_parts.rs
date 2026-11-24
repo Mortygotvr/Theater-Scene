@@ -310,10 +310,31 @@ pub fn point(spec: &str, slots: &HashMap<usize, String>, masks: &HashMap<String,
     let (w, h) = (v.get("width")?.as_f64()? as f32, v.get("height")?.as_f64()? as f32);
     let p = v.get("points")?.get(name.trim())?.as_array()?;
     let (px, py, depth) = (p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32, p.get(2)?.as_f64()? as f32);
-    let (_, mask) = crate::resolve_target_mask(&real, slots, masks)?;
-    let (lx, ly) = (px * mask.width as f32 / w.max(1.0), py * mask.height as f32 / h.max(1.0));
-    let (x, y) = mask.local_to_world(lx, ly);
+    let place = placement(&real, slots, masks);
+    let (x, y) = place(px / w.max(1.0), py / h.max(1.0));
     Some((x, y, depth))
+}
+
+/// Where a Puppet source's picture is on the canvas: (fraction across,
+/// fraction down) of it to a canvas point. Its target mask's when it's a
+/// target (exact, tilts too); else its place in the Studio (moved, sized,
+/// turned); else the whole canvas (a full-screen source, the usual)
+fn placement<'a>(source: &str, slots: &'a HashMap<usize, String>, masks: &'a HashMap<String, CollisionMask>) -> Box<dyn Fn(f32, f32) -> (f32, f32) + 'a> {
+    if let Some((_, mask)) = crate::resolve_target_mask(source, slots, masks) {
+        return Box::new(move |fx, fy| mask.local_to_world(fx * mask.width as f32, fy * mask.height as f32));
+    }
+    let placed = crate::state::get_state().studio_sources.read().iter().find(|s| s.name == source).map(|s| (s.x, s.y, s.width, s.height, s.roll));
+    if let Some((x, y, w, h, roll)) = placed.filter(|p| p.2 > 0.0 && p.3 > 0.0) {
+        let (c, s) = (roll.to_radians().cos(), roll.to_radians().sin());
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        return Box::new(move |fx, fy| {
+            let (lx, ly) = ((fx - 0.5) * w, (fy - 0.5) * h);
+            (cx + lx * c - ly * s, cy + lx * s + ly * c)
+        });
+    }
+    let (cw, ch) = crate::obs_source::get_obs_canvas_resolution();
+    let (cw, ch) = (cw.max(1) as f32, ch.max(1) as f32);
+    Box::new(move |fx, fy| (fx * cw, fy * ch))
 }
 
 /// The Puppet source a point names ("" the first one)
@@ -340,12 +361,8 @@ pub fn depth_view(source: &str, slots: &HashMap<usize, String>, masks: &HashMap<
         return None;
     }
     let real = v.get("source")?.as_str()?.to_string();
-    let (_, mask) = crate::resolve_target_mask(&real, slots, masks)?;
-    let (mw, mh) = (mask.width as f32, mask.height as f32);
-    let o = mask.local_to_world(0.0, 0.0);
-    let a = mask.local_to_world(mw, 0.0);
-    let b = mask.local_to_world(0.0, mh);
-    affine_to_uv(o, a, b).map(|(to_u, to_v)| DepthView { texture, to_u, to_v })
+    let place = placement(&real, slots, masks);
+    affine_to_uv(place(0.0, 0.0), place(1.0, 0.0), place(0.0, 1.0)).map(|(to_u, to_v)| DepthView { texture, to_u, to_v })
 }
 
 /// The canvas to a picture whose corners are `o` (top left), `a` (top
@@ -378,6 +395,32 @@ mod depth_tests {
         let (u, v) = affine_to_uv((300.0, 100.0), (300.0, 500.0), (100.0, 100.0)).unwrap();
         let at = |x: f32, y: f32| (u[0] * x + u[1] * y + u[2], v[0] * x + v[1] * y + v[2]);
         assert!(near(at(300.0, 500.0), (1.0, 0.0)) && near(at(100.0, 100.0), (0.0, 1.0)));
+    }
+
+    /// A Puppet that isn't a target: its place in the Studio (here at
+    /// (100, 50), 800 x 400, then turned a quarter) puts its points
+    #[test]
+    fn a_puppet_not_a_target_is_placed_as_in_the_studio() {
+        let state = crate::state::get_state();
+        let src = crate::StudioSource {
+            scene: String::new(), name: "PlacedPuppetTest".into(), slot: 0, x: 100.0, y: 50.0, width: 800.0, height: 400.0,
+            roll: 0.0, pitch: 0.0, yaw: 0.0, is_target: false, match_obs: false, is_visible: true, file_path: String::new(),
+            default_x: 0.0, default_y: 0.0, default_width: 800.0, default_height: 400.0, default_roll: 0.0, mask_alpha: None,
+        };
+        state.studio_sources.write().push(src);
+        let (slots, masks) = (HashMap::new(), HashMap::new());
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        {
+            let place = placement("PlacedPuppetTest", &slots, &masks);
+            assert!(near(place(0.0, 0.0), (100.0, 50.0)) && near(place(1.0, 1.0), (900.0, 450.0)) && near(place(0.5, 0.5), (500.0, 250.0)));
+        }
+        state.studio_sources.write().iter_mut().find(|s| s.name == "PlacedPuppetTest").unwrap().roll = 90.0;
+        {
+            let place = placement("PlacedPuppetTest", &slots, &masks);
+            // Turned a quarter round its middle: its top right corner below the middle
+            assert!(near(place(0.5, 0.5), (500.0, 250.0)) && near(place(1.0, 0.0), (700.0, 650.0)), "{:?}", place(1.0, 0.0));
+        }
+        state.studio_sources.write().retain(|s| s.name != "PlacedPuppetTest");
     }
 
     #[test]
