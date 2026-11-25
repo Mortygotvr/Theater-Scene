@@ -64,8 +64,8 @@ function on_redeem(params)
     end
 
     -- 3. Trigger GPU Swirl Effect on the Target Avatar
-    -- Applies the vortex twist shader directly to the target source;
-    -- the bounce squish and jolt below mix in with it
+    -- Applies the vortex twist shader directly to the target source
+    -- (a squish or a jolt with it: the redeem's own reaction at start)
     trust.trigger_reaction({
         target = target_name,
         impactReactions = {
@@ -79,10 +79,7 @@ function on_redeem(params)
                     swirl_intensity = setting("swirl_intensity", 8.0),
                     swirl_speed = setting("swirl_speed", 2.5) * speed_ratio
                 }
-            },
-            -- Inward gravitational avatar compression
-            bounce = { enabled = true, squish_amount = -0.22, duration_ms = math.floor(doom_duration * 1000) },
-            jolt = { enabled = true, intensity = 0.15, duration_ms = 400 }
+            }
         }
     })
 
