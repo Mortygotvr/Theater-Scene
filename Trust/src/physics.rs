@@ -140,10 +140,10 @@ pub fn parse_shake_config(m: &std::collections::HashMap<String, serde_json::Valu
         .unwrap_or_default()
 }
 
-/// Which single avatar reaction (if any) fires when a throwable connects.
-/// The redeem editor only ever enables one of bounce/pixel_drip/jolt at a
-/// time (see `RedeemConfig` in studio_app.rs), so this resolves to a single
-/// kind + generic amount rather than tracking all three independently.
+/// An avatar reaction's kind. The redeem editor enables one at a time, but a
+/// script can ask for several (Doom: a swirl, a squish and a jolt): they all
+/// run together (ImpactReactionConfig::also, and one of each kind per avatar
+/// in state::GlobalState::avatar_reactions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ImpactReactionKind {
     #[default]
@@ -180,16 +180,27 @@ pub struct ImpactReactionConfig {
     /// Puppet, else on every Puppet. Not one of the exclusive styles above:
     /// it goes with any of them (a bounce and the avatar's "Knocked Out").
     pub animation: Option<(String, ShakeTiming)>,
+    /// The other styles enabled with it (a script's swirl + squish + jolt):
+    /// they all fire together, stacked on the avatar
+    pub also: Vec<ImpactReactionConfig>,
 }
 
 impl ImpactReactionConfig {
+    /// Every style it fires (itself, then `also`), without the empty ones
+    pub fn styles(&self) -> impl Iterator<Item = &ImpactReactionConfig> {
+        std::iter::once(self).chain(self.also.iter()).filter(|s| s.kind != ImpactReactionKind::None)
+    }
+
     /// Parse the `impactReactions` object:
     /// `{ bounce: {enabled, squish_amount, duration_ms},
     ///    pixel_drip: {enabled, viscosity, duration_ms},
     ///    jolt: {enabled, intensity, duration_ms} }`.
-    /// Only the first enabled entry (bounce, then pixel_drip, then jolt) applies.
+    /// Every enabled entry applies, together (custom_script, bounce,
+    /// pixel_drip, jolt: the first is the main one, the others in `also`).
     pub fn parse(v: Option<&serde_json::Value>) -> Self {
-        let mut c = Self::parse_style(v);
+        let mut styles = Self::parse_styles(v);
+        let mut c = if styles.is_empty() { Self::default() } else { styles.remove(0) };
+        c.also = styles;
         c.animation = v.and_then(|v| v.get("puppet_animation")).filter(|a| a.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false)).and_then(|a| {
             let clip = a.get("clip").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty())?.to_string();
             let timing = a.get("timing").and_then(|t| serde_json::from_value::<ShakeTiming>(t.clone()).ok()).unwrap_or_default();
@@ -205,8 +216,25 @@ impl ImpactReactionConfig {
         if c.timing != when {
             c.kind = ImpactReactionKind::None;
         }
+        c.also.retain(|s| s.timing == when);
         c.animation = c.animation.filter(|(_, t)| *t == when);
-        (c.kind != ImpactReactionKind::None || c.animation.is_some()).then_some(c)
+        (c.styles().next().is_some() || c.animation.is_some()).then_some(c)
+    }
+
+    /// Every enabled style, in that order: custom_script, bounce, pixel_drip, jolt
+    fn parse_styles(v: Option<&serde_json::Value>) -> Vec<Self> {
+        let Some(v) = v else { return Vec::new(); };
+        let mut styles = Vec::new();
+        for key in ["custom_script", "bounce", "pixel_drip", "jolt"] {
+            let Some(entry) = v.get(key).or_else(|| (key == "pixel_drip").then(|| v.get("pixelDrip")).flatten()) else { continue };
+            let mut one = serde_json::Map::new();
+            one.insert(key.to_string(), entry.clone());
+            let style = Self::parse_style(Some(&serde_json::Value::Object(one)));
+            if style.kind != ImpactReactionKind::None {
+                styles.push(style);
+            }
+        }
+        styles
     }
 
     fn parse_style(v: Option<&serde_json::Value>) -> Self {
@@ -239,6 +267,7 @@ impl ImpactReactionConfig {
                         timing: parse_timing(c),
                         custom_params,
                         animation: None,
+                        also: Vec::new(),
                     };
                 }
             }
@@ -252,6 +281,7 @@ impl ImpactReactionConfig {
                     timing: parse_timing(b),
                     custom_params: Vec::new(),
                     animation: None,
+                    also: Vec::new(),
                 };
             }
         }
@@ -264,6 +294,7 @@ impl ImpactReactionConfig {
                     timing: parse_timing(d),
                     custom_params: Vec::new(),
                     animation: None,
+                    also: Vec::new(),
                 };
             }
         }
@@ -276,6 +307,7 @@ impl ImpactReactionConfig {
                     timing: parse_timing(j),
                     custom_params: Vec::new(),
                     animation: None,
+                    also: Vec::new(),
                 };
             }
         }
@@ -329,7 +361,7 @@ pub fn custom_reaction_script_path(id: u64) -> Option<String> {
 /// trigger_impact_internal) would deadlock re-locking `state.physics`, which
 /// is why `fire_impact_reaction_local` exists for that case.
 pub fn fire_impact_reaction(reaction: &ImpactReactionConfig, target_name: &str, fallback_x: f32, fallback_y: f32) {
-    if reaction.kind == ImpactReactionKind::PixelDrip {
+    if reaction.styles().any(|s| s.kind == ImpactReactionKind::PixelDrip) {
         let state = crate::state::get_state();
         let mut physics = state.physics.write();
         fire_impact_reaction_local(reaction, target_name, fallback_x, fallback_y, None, &mut physics.particles);
@@ -472,6 +504,21 @@ fn fire_impact_reaction_local(
     if let Some((clip, _)) = &reaction.animation {
         crate::puppet_redeem::play_reaction_animation(clip, target_name);
     }
+    // Every style enabled with it, together (a swirl with a squish and a jolt)
+    for style in reaction.styles() {
+        fire_reaction_style(style, target_name, fallback_x, fallback_y, target_hb, new_particles);
+    }
+}
+
+/// One reaction style on `target_name` (the source's own name)
+fn fire_reaction_style(
+    reaction: &ImpactReactionConfig,
+    target_name: &str,
+    fallback_x: f32,
+    fallback_y: f32,
+    target_hb: Option<&crate::types::Hitbox>,
+    new_particles: &mut Vec<Particle>,
+) {
     match reaction.kind {
         ImpactReactionKind::Bounce | ImpactReactionKind::Jolt | ImpactReactionKind::PixelDrip | ImpactReactionKind::Custom(_) => {
             // Persistent per-frame reaction: the render pass reads this every
@@ -1746,6 +1793,31 @@ impl PhysicsEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_enabled_style_fires_together_each_at_its_own_time() {
+        use super::{ImpactReactionConfig, ImpactReactionKind, ShakeTiming};
+        // Doom's: a swirl script, a squish and a jolt
+        let v = serde_json::json!({
+            "custom_script": { "enabled": true, "path": "filters/swirl.lua", "duration_ms": 5000, "params": { "swirl_intensity": 8.0 }, "timing": "start" },
+            "bounce": { "enabled": true, "squish_amount": -0.22, "duration_ms": 5000, "timing": "start" },
+            "pixel_drip": { "enabled": false },
+            "jolt": { "enabled": true, "intensity": 0.15, "duration_ms": 400, "timing": "impact" }
+        });
+        let c = ImpactReactionConfig::parse(Some(&v));
+        let kinds = |c: &ImpactReactionConfig| c.styles().map(|s| s.kind).collect::<Vec<_>>();
+        assert!(matches!(c.kind, ImpactReactionKind::Custom(_)));
+        assert_eq!(kinds(&c)[1..], [ImpactReactionKind::Bounce, ImpactReactionKind::Jolt]);
+        assert_eq!((c.also[0].amount, c.also[0].duration_ms), (-0.22, 5000));
+        assert_eq!(c.custom_params, vec![("swirl_intensity".to_string(), 8.0)]);
+        // Each at its own time: the jolt on impact only, the others at the start
+        let start = c.at(ShakeTiming::Start).unwrap();
+        assert_eq!(kinds(&start).len(), 2);
+        assert_eq!(kinds(&c.at(ShakeTiming::Impact).unwrap()), [ImpactReactionKind::Jolt]);
+        // One alone, as the editor saves it: just that one
+        let one = ImpactReactionConfig::parse(Some(&serde_json::json!({ "pixelDrip": { "enabled": true } })));
+        assert_eq!(kinds(&one), [ImpactReactionKind::PixelDrip]);
+    }
+
     #[test]
     fn a_puppet_animation_goes_with_the_reaction_at_its_own_time() {
         use super::{ImpactReactionConfig, ImpactReactionKind, ShakeTiming};

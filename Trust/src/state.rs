@@ -123,7 +123,9 @@ pub struct GlobalState {
     pub studio_drag_state: RwLock<crate::types::GizmoDragState>,
     pub studio_pending_transform_changes: std::sync::atomic::AtomicBool,
     pub screen_shake: RwLock<Option<ScreenShakeState>>,
-    pub avatar_reactions: RwLock<HashMap<String, AvatarReactionState>>,
+    /// Each avatar's running reactions: one of each kind, stacked (a swirl,
+    /// a squish and a jolt together), oldest first
+    pub avatar_reactions: RwLock<HashMap<String, Vec<AvatarReactionState>>>,
 }
 
 impl GlobalState {
@@ -267,7 +269,8 @@ impl GlobalState {
     /// the given target. `custom_params` is only meaningful for `Custom`.
     /// `hit` is where the target was hit, in its own frame (see ReactionHit).
     /// Hits add up: those of the same reaction still running are kept, each
-    /// lasting `duration_ms` from when it landed.
+    /// lasting `duration_ms` from when it landed. Reactions of other kinds
+    /// keep running with it (they stack); one of the same kind is replaced.
     pub fn trigger_avatar_reaction(
         &self,
         target: &str,
@@ -282,9 +285,12 @@ impl GlobalState {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let mut reactions = self.avatar_reactions.write();
-        let mut hits: Vec<ReactionHit> = reactions
-            .get(target)
-            .filter(|r| r.kind == kind)
+        let running = reactions.entry(target.to_string()).or_default();
+        // The ones over are dropped
+        running.retain(|r| now_ms.saturating_sub(r.start_ms) < r.duration_ms as u64);
+        let same = running.iter().position(|r| r.kind == kind);
+        let mut hits: Vec<ReactionHit> = same
+            .map(|i| &running[i])
             .map(|r| {
                 r.hits
                     .iter()
@@ -298,19 +304,29 @@ impl GlobalState {
         }
         let oldest = hits.len().saturating_sub(MAX_REACTION_HITS);
         hits.drain(..oldest);
-        reactions.insert(
-            target.to_string(),
-            AvatarReactionState { kind, start_ms: now_ms, duration_ms, amount, custom_params, hits },
-        );
+        let new = AvatarReactionState { kind, start_ms: now_ms, duration_ms, amount, custom_params, hits };
+        match same {
+            Some(i) => running[i] = new,
+            None => running.push(new),
+        }
     }
 
-    /// `target`'s reaction, if it has one running.
+    /// `target`'s first running reaction (see `get_avatar_reactions`)
     pub fn get_avatar_reaction_progress(&self, target: &str) -> Option<ActiveReaction> {
-        let state = self.avatar_reactions.read().get(target)?.clone();
+        self.get_avatar_reactions(target).into_iter().next()
+    }
+
+    /// `target`'s running reactions, oldest first: they stack
+    pub fn get_avatar_reactions(&self, target: &str) -> Vec<ActiveReaction> {
+        let running = self.avatar_reactions.read().get(target).cloned().unwrap_or_default();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        running.into_iter().filter_map(|state| Self::active(state, now_ms)).collect()
+    }
+
+    fn active(state: AvatarReactionState, now_ms: u64) -> Option<ActiveReaction> {
         let elapsed_ms = now_ms.saturating_sub(state.start_ms);
         if elapsed_ms >= state.duration_ms as u64 {
             return None;

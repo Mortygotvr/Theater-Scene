@@ -735,7 +735,7 @@ unsafe extern "C" fn source_destroy(_data: *mut c_void) {
             if let Some(tr) = REACTION_TEXRENDER.lock().take() {
                 (fns.gs_texrender_destroy)(tr as *mut c_void);
             }
-            if let Some(tr) = REACTION_OUT_TEXRENDER.lock().take() {
+            for (tr, _) in REACTION_OUT_TEXRENDERS.lock().drain(..) {
                 (fns.gs_texrender_destroy)(tr as *mut c_void);
             }
             destroy_preview_staging(fns);
@@ -2767,15 +2767,17 @@ unsafe extern "C" fn rust_render_scene_item_cb(
             // filters/pixel_drip.lua — same shader source, compiled by Rust
             // instead of by an attached OBS Lua filter). Jolt stays a cheap
             // jitter+flash approximation since no shader reference exists for it.
-            let reaction = crate::state::get_state().get_avatar_reaction_progress(&item_key);
+            // All its running reactions stack: the shader ones run one after
+            // the other (a swirl, then a squish), a jolt shakes the result.
+            let reactions = crate::state::get_state().get_avatar_reactions(&item_key);
             let mut jolt_flash: Option<(f32, f32, f32, f32, f32)> = None; // (cx, cy, w, h, alpha)
-            let mut shader_reaction: Option<crate::state::ActiveReaction> = None;
-            if let Some(reaction) = reaction {
+            let mut shader_reactions: Vec<crate::state::ActiveReaction> = Vec::new();
+            for reaction in reactions {
                 match reaction.kind {
                     crate::physics::ImpactReactionKind::Bounce
                     | crate::physics::ImpactReactionKind::PixelDrip
                     | crate::physics::ImpactReactionKind::Custom(_) => {
-                        shader_reaction = Some(reaction);
+                        shader_reactions.push(reaction);
                     }
                     crate::physics::ImpactReactionKind::Jolt => {
                         let (progress, amount) = (reaction.progress, reaction.amount);
@@ -2802,20 +2804,31 @@ unsafe extern "C" fn rust_render_scene_item_cb(
             // drips/squish have room to spill) *before* the shader ever runs —
             // see `capture_rotated_source_to_texture` for why this order matters.
             let mut captured_tex: *mut c_void = std::ptr::null_mut();
-            let mut reaction_effect: *mut c_void = std::ptr::null_mut();
             let mut cap_w = bw;
             let mut cap_h = bh;
             let mut pad_x = 1.0f32;
             let mut pad_y = 1.0f32;
-            if let Some(kind) = shader_reaction.as_ref().map(|r| r.kind) {
-                reaction_effect = get_or_create_reaction_effect(gfx_fns, kind);
-                if !reaction_effect.is_null() {
+            // Each shader reaction with its compiled shader (those that load)
+            let shader_steps: Vec<(crate::state::ActiveReaction, *mut c_void)> = shader_reactions
+                .into_iter()
+                .map(|r| {
+                    let effect = get_or_create_reaction_effect(gfx_fns, r.kind);
+                    (r, effect)
+                })
+                .filter(|(_, e)| !e.is_null())
+                .collect();
+            if !shader_steps.is_empty() {
+                {
                     // Generous room for PixelDrip, Bounce, and Custom shaders (e.g. Swirl in Doom)
-                    // to spill out freely into the scene with zero rectangular border clipping.
-                    let (px, py) = match kind {
-                        crate::physics::ImpactReactionKind::PixelDrip => (2.0, 3.0),
-                        _ => (2.5, 2.5),
-                    };
+                    // to spill out freely into the scene with zero rectangular border clipping
+                    // (the most any of the stacked ones needs).
+                    let (px, py) = shader_steps.iter().fold((1.0f32, 1.0f32), |(px, py), (r, _)| {
+                        let (x, y) = match r.kind {
+                            crate::physics::ImpactReactionKind::PixelDrip => (2.0, 3.0),
+                            _ => (2.5, 2.5),
+                        };
+                        (px.max(x), py.max(y))
+                    });
                     pad_x = px;
                     pad_y = py;
                     let disp_w = if src.width > 0.0 { src.width } else { bw };
@@ -2854,22 +2867,20 @@ unsafe extern "C" fn rust_render_scene_item_cb(
             }
             let using_shader_capture = !captured_tex.is_null();
 
+            // The shader reactions one after the other, each on the last one's picture
             let mut reacted_tex: *mut c_void = std::ptr::null_mut();
-            let shader_hits = shader_reaction
-                .as_ref()
-                .map(|r| ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), (src.roll, src.pitch, src.yaw)))
-                .unwrap_or_default();
+            let hits_of = |r: &crate::state::ActiveReaction| ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), (src.roll, src.pitch, src.yaw));
             if using_shader_capture {
-                if let Some(ref reaction) = shader_reaction {
-                    reacted_tex = capture_reaction_shader_to_texture(
-                        gfx_fns,
-                        reaction_effect,
-                        captured_tex,
-                        cap_w as u32,
-                        cap_h as u32,
-                        reaction,
-                        &shader_hits,
-                    );
+                let mut tex = captured_tex;
+                for (step, (reaction, effect)) in shader_steps.iter().enumerate() {
+                    let out = capture_reaction_shader_to_texture(gfx_fns, *effect, tex, cap_w as u32, cap_h as u32, reaction, &hits_of(reaction), step);
+                    if out.is_null() {
+                        break;
+                    }
+                    tex = out;
+                }
+                if tex != captured_tex {
+                    reacted_tex = tex;
                 }
             }
 
@@ -2936,8 +2947,8 @@ unsafe extern "C" fn rust_render_scene_item_cb(
                     }
                 }
             } else if using_shader_capture {
-                if let Some(ref reaction) = shader_reaction {
-                    draw_reaction_shader(gfx_fns, reaction_effect, captured_tex, cap_w, cap_h, reaction, &shader_hits);
+                if let Some((reaction, effect)) = shader_steps.first() {
+                    draw_reaction_shader(gfx_fns, *effect, captured_tex, cap_w, cap_h, reaction, &hits_of(reaction));
                 }
             } else {
                 let is_gc = is_game_capture_source(scene_fns, source);
@@ -3180,8 +3191,8 @@ pub fn reload_reaction_script(path: &std::path::Path) {
 /// through a custom shader — reused across frames/targets, resized as needed.
 static REACTION_TEXRENDER: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
 static REACTION_TEXRENDER_DIMS: parking_lot::Mutex<(u32, u32)> = parking_lot::Mutex::new((0, 0));
-static REACTION_OUT_TEXRENDER: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
-static REACTION_OUT_TEXRENDER_DIMS: parking_lot::Mutex<(u32, u32)> = parking_lot::Mutex::new((0, 0));
+/// Each stacked reaction's own output (texrender, size): the next one reads it
+static REACTION_OUT_TEXRENDERS: parking_lot::Mutex<Vec<(usize, (u32, u32))>> = parking_lot::Mutex::new(Vec::new());
 
 /// Reaction shaders that failed to load, so trust_debug.log gets each once
 /// rather than every frame the reaction is active.
@@ -4339,27 +4350,32 @@ unsafe fn capture_reaction_shader_to_texture(
     cap_h: u32,
     reaction: &crate::state::ActiveReaction,
     hits: &ReactionShaderHits,
+    step: usize,
 ) -> *mut c_void {
     if cap_w == 0 || cap_h == 0 || effect.is_null() || captured_tex.is_null() {
         return std::ptr::null_mut();
     }
-    let mut tr_lock = REACTION_OUT_TEXRENDER.lock();
-    let mut dims_lock = REACTION_OUT_TEXRENDER_DIMS.lock();
-
-    if tr_lock.is_none() || *dims_lock != (cap_w, cap_h) {
-        if let Some(old) = tr_lock.take() {
-            unsafe { (fns.gs_texrender_destroy)(old as *mut c_void); }
+    // Its own texrender per stacked step (step N reads step N-1's)
+    let texrender = {
+        let mut outs = REACTION_OUT_TEXRENDERS.lock();
+        while outs.len() <= step {
+            let ptr = unsafe { (fns.gs_texrender_create)(3 /* GS_RGBA */, 0) };
+            if ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            outs.push((ptr as usize, (cap_w, cap_h)));
         }
-        let ptr = unsafe { (fns.gs_texrender_create)(3 /* GS_RGBA */, 0) };
-        if ptr.is_null() {
-            return std::ptr::null_mut();
+        if outs[step].1 != (cap_w, cap_h) {
+            unsafe { (fns.gs_texrender_destroy)(outs[step].0 as *mut c_void) };
+            let ptr = unsafe { (fns.gs_texrender_create)(3 /* GS_RGBA */, 0) };
+            if ptr.is_null() {
+                outs.remove(step);
+                return std::ptr::null_mut();
+            }
+            outs[step] = (ptr as usize, (cap_w, cap_h));
         }
-        *tr_lock = Some(ptr as usize);
-        *dims_lock = (cap_w, cap_h);
-    }
-    let texrender = tr_lock.unwrap() as *mut c_void;
-    drop(tr_lock);
-    drop(dims_lock);
+        outs[step].0 as *mut c_void
+    };
 
     unsafe {
         (fns.gs_texrender_reset)(texrender);
@@ -7791,9 +7807,15 @@ mod tests {
         assert_eq!(hits.iter().map(|&(x, y, _)| (x, y)).collect::<Vec<_>>(), [(0.2, 0.3), (0.8, 0.6)]);
         // Healed hits (past the duration) are dropped; another reaction starts over
         state.trigger_avatar_reaction(target, kind, 0, 0.0, Vec::new(), Some((0.5, 0.5)));
-        assert_eq!(state.avatar_reactions.read()[target].hits.len(), 1);
+        let hits_of = |k| state.avatar_reactions.read()[target].iter().find(|r| r.kind == k).map(|r| r.hits.len());
+        assert_eq!(hits_of(kind), Some(1));
+        // Another kind runs with it, its own hits apart
+        state.trigger_avatar_reaction(target, kind, 5000, 0.0, Vec::new(), Some((0.5, 0.5)));
         state.trigger_avatar_reaction(target, crate::physics::ImpactReactionKind::Bounce, 5000, 0.4, Vec::new(), Some((0.1, 0.1)));
-        assert_eq!(state.avatar_reactions.read()[target].hits.len(), 1);
+        assert_eq!(hits_of(crate::physics::ImpactReactionKind::Bounce), Some(1));
+        assert_eq!(hits_of(kind), Some(1));
+        let kinds: Vec<_> = state.get_avatar_reactions(target).iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [kind, crate::physics::ImpactReactionKind::Bounce], "they stack, oldest first");
         let max = crate::state::MAX_REACTION_HITS;
         for i in 0..max + 10 {
             state.trigger_avatar_reaction(target, kind, 60000, 0.0, Vec::new(), Some((i as f32, 0.5)));
