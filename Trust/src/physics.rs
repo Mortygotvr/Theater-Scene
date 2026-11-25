@@ -510,6 +510,30 @@ fn fire_impact_reaction_local(
     }
 }
 
+/// Where `target`'s solid pixels are in its own frame (x0, y0, x1, y1: 0..1
+/// across it), from its scanned outline. None without one.
+pub fn content_in_target_frame(target: &str, target_hb: Option<&crate::types::Hitbox>) -> Option<[f32; 4]> {
+    let hb = target_hb.copied().or_else(|| {
+        let state = crate::state::get_state();
+        let hitboxes = state.hitboxes.try_read()?;
+        let slots = state.target_slots.try_read()?;
+        crate::resolve_target_hitbox(target, &slots, &hitboxes).map(|(_, hb)| *hb)
+    })?;
+    if !hb.active || hb.world_width <= 1.0 || hb.world_height <= 1.0 {
+        return None;
+    }
+    let frame = TargetFrame::find(target, None)?;
+    let (x0, y0, x1, y1) = (hb.world_x, hb.world_y, hb.world_x + hb.world_width, hb.world_y + hb.world_height);
+    let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| frame.to_local(x, y));
+    let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (x, y) in corners {
+        a = [a[0].min(x), a[1].min(y)];
+        b = [b[0].max(x), b[1].max(y)];
+    }
+    let c = [a[0].clamp(0.0, 1.0), a[1].clamp(0.0, 1.0), b[0].clamp(0.0, 1.0), b[1].clamp(0.0, 1.0)];
+    (c[2] - c[0] > 0.01 && c[3] - c[1] > 0.01).then_some(c)
+}
+
 /// One reaction style on `target_name` (the source's own name)
 fn fire_reaction_style(
     reaction: &ImpactReactionConfig,
@@ -519,6 +543,9 @@ fn fire_reaction_style(
     target_hb: Option<&crate::types::Hitbox>,
     new_particles: &mut Vec<Particle>,
 ) {
+    if reaction.kind != ImpactReactionKind::None {
+        crate::state::get_state().remember_avatar_content(target_name, content_in_target_frame(target_name, target_hb));
+    }
     match reaction.kind {
         ImpactReactionKind::Bounce | ImpactReactionKind::Jolt | ImpactReactionKind::PixelDrip | ImpactReactionKind::Custom(_) => {
             // Persistent per-frame reaction: the render pass reads this every

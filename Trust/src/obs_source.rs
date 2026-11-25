@@ -2808,6 +2808,8 @@ unsafe extern "C" fn rust_render_scene_item_cb(
             let mut cap_h = bh;
             let mut pad_x = 1.0f32;
             let mut pad_y = 1.0f32;
+            // Where the avatar is in its source (see GlobalState::avatar_content)
+            let avatar_content = crate::state::get_state().avatar_content.read().get(&item_key).copied();
             // Each shader reaction with its compiled shader (those that load)
             let shader_steps: Vec<(crate::state::ActiveReaction, *mut c_void)> = shader_reactions
                 .into_iter()
@@ -2829,12 +2831,17 @@ unsafe extern "C" fn rust_render_scene_item_cb(
                         };
                         (px.max(x), py.max(y))
                     });
-                    pad_x = px;
-                    pad_y = py;
+                    // That much room around the avatar itself: a full-screen
+                    // Puppet's source already has it (no padding, no squeeze)
+                    let (fx, fy) = avatar_content.map_or((1.0, 1.0), |c| (c[2] - c[0], c[3] - c[1]));
+                    pad_x = (px * fx).max(1.0);
+                    pad_y = (py * fy).max(1.0);
                     let disp_w = if src.width > 0.0 { src.width } else { bw };
                     let disp_h = if src.height > 0.0 { src.height } else { bh };
-                    let max_cap_w = (bw * pad_x).min(1024.0).max(64.0);
-                    let max_cap_h = (bh * pad_y).min(1024.0).max(64.0);
+                    // Unpadded (a full-screen source): up to its full size
+                    let limit = if pad_x.max(pad_y) <= 1.01 { 2048.0 } else { 1024.0 };
+                    let max_cap_w = (bw * pad_x).min(limit).max(64.0);
+                    let max_cap_h = (bh * pad_y).min(limit).max(64.0);
                     let min_cap_w = bw.min(256.0).min(max_cap_w);
                     let min_cap_h = bh.min(256.0).min(max_cap_h);
                     let target_cap_w = (disp_w * pad_x * 1.5).max(min_cap_w).min(max_cap_w);
@@ -2869,7 +2876,7 @@ unsafe extern "C" fn rust_render_scene_item_cb(
 
             // The shader reactions one after the other, each on the last one's picture
             let mut reacted_tex: *mut c_void = std::ptr::null_mut();
-            let hits_of = |r: &crate::state::ActiveReaction| ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), (src.roll, src.pitch, src.yaw));
+            let hits_of = |r: &crate::state::ActiveReaction| ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), (src.roll, src.pitch, src.yaw), avatar_content);
             if using_shader_capture {
                 let mut tex = captured_tex;
                 for (step, (reaction, effect)) in shader_steps.iter().enumerate() {
@@ -4204,6 +4211,9 @@ unsafe fn capture_rotated_source_to_texture(
 #[derive(Default)]
 struct ReactionShaderHits {
     hits: Vec<(f32, f32, f32)>,
+    /// The avatar on the capture: its middle (u, v) and its size against its
+    /// source's (the larger side; 1 when it fills it)
+    avatar: (f32, f32, f32),
     view_px: (f32, f32),
     target_px: (f32, f32),
 }
@@ -4212,19 +4222,31 @@ impl ReactionShaderHits {
     /// `reaction`'s hits (in the target's own frame) placed on its capture:
     /// the target `size` on the canvas, turned by `rotation` (roll, pitch,
     /// yaw), in the middle of a capture `pad` times its size.
-    fn new(reaction: &crate::state::ActiveReaction, size: (f32, f32), pad: (f32, f32), rotation: (f32, f32, f32)) -> Self {
+    /// `content`: where the avatar is in its source (GlobalState::avatar_content).
+    fn new(reaction: &crate::state::ActiveReaction, size: (f32, f32), pad: (f32, f32), rotation: (f32, f32, f32), content: Option<[f32; 4]>) -> Self {
         let (w, h) = size;
         let view_px = ((w * pad.0).max(1.0), (h * pad.1).max(1.0));
         let (roll, pitch, yaw) = rotation;
+        let on_capture = |x: f32, y: f32| {
+            let (px, py) = crate::tracker::project_3d_canvas((x - 0.5) * w, (y - 0.5) * h, 0.0, 0.0, roll, pitch, yaw);
+            (0.5 + px / view_px.0, 0.5 + py / view_px.1)
+        };
         let hits = reaction
             .hits
             .iter()
             .map(|&(x, y, age)| {
-                let (px, py) = crate::tracker::project_3d_canvas((x - 0.5) * w, (y - 0.5) * h, 0.0, 0.0, roll, pitch, yaw);
-                (0.5 + px / view_px.0, 0.5 + py / view_px.1, age)
+                let (u, v) = on_capture(x, y);
+                (u, v, age)
             })
             .collect();
-        Self { hits, view_px, target_px: (w, h) }
+        let avatar = match content {
+            Some([x0, y0, x1, y1]) => {
+                let (u, v) = on_capture((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                (u, v, (x1 - x0).max(y1 - y0).clamp(0.01, 1.0))
+            }
+            None => (0.5, 0.5, 1.0),
+        };
+        Self { hits, avatar, view_px, target_px: (w, h) }
     }
 }
 
@@ -4301,6 +4323,11 @@ unsafe fn draw_reaction_shader(
                 }
             }
             drop(dcache);
+            // Where the avatar is on the capture, and its size against its
+            // source's (a full-screen Puppet's is small): centre on it, size to it
+            set(b"avatar_x\0", hits.avatar.0);
+            set(b"avatar_y\0", hits.avatar.1);
+            set(b"avatar_scale\0", hits.avatar.2);
             // Where it was hit and how big things are (see ReactionShaderHits)
             set(b"duration\0", duration_s);
             set(b"view_width\0", hits.view_px.0);
@@ -7793,6 +7820,25 @@ mod tests {
         let names: Vec<String> = extract_default_floats_from_lua(&source).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["bite_size", "teeth_count", "teeth_depth", "chomp_speed", "heal_start", "edge_darkening"]);
         mlua::Lua::new().load(&source).set_name("bite_vanish.lua").into_function().expect("the Lua compiles");
+    }
+
+    #[test]
+    fn test_a_reaction_centres_on_the_avatar_not_its_source() {
+        let reaction = crate::state::ActiveReaction {
+            kind: crate::physics::ImpactReactionKind::Custom(1),
+            progress: 0.5,
+            amount: 0.0,
+            duration_ms: 1000,
+            custom_params: Vec::new(),
+            hits: Vec::new(),
+        };
+        // A full-screen Puppet, its avatar on the left third, unpadded
+        let h = ReactionShaderHits::new(&reaction, (1920.0, 1080.0), (1.0, 1.0), (0.0, 0.0, 0.0), Some([0.0, 0.2, 0.3, 0.7]));
+        let (u, v, s) = h.avatar;
+        assert!((u - 0.15).abs() < 1e-4 && (v - 0.45).abs() < 1e-4 && (s - 0.5).abs() < 1e-4, "{:?}", h.avatar);
+        // A normal avatar (no box known), padded: its middle, full size
+        let h = ReactionShaderHits::new(&reaction, (400.0, 600.0), (2.5, 2.5), (0.0, 0.0, 0.0), None);
+        assert_eq!(h.avatar, (0.5, 0.5, 1.0));
     }
 
     #[test]

@@ -13,6 +13,11 @@ uniform float swirl_radius;
 uniform float swirl_intensity;
 uniform float swirl_speed;
 uniform float scale_factor;
+// Set by Theater Scene: the avatar's middle on the picture, and its size
+// against the source's (a full-screen Puppet is a small part of it)
+uniform float avatar_x = 0.5;
+uniform float avatar_y = 0.5;
+uniform float avatar_scale = 1.0;
 
 sampler_state textureSampler {
     Filter    = Linear;
@@ -39,7 +44,8 @@ VertOut VSDefault(VertData v_in) {
 }
 
 float4 PSDefault(VertOut v_in) : TARGET {
-    float2 center = float2(0.5, 0.5);
+    // Around the avatar, sized to it
+    float2 center = float2(avatar_x, avatar_y);
     float2 uv = v_in.uv - center;
 
     // Distance from center
@@ -49,7 +55,7 @@ float4 PSDefault(VertOut v_in) : TARGET {
     float angle = atan2(uv.y, uv.x);
 
     // Swirl offset based on distance (smoothstep creates a nice falloff so edges don't twist violently)
-    float effect = smoothstep(swirl_radius, 0.0, dist);
+    float effect = smoothstep(swirl_radius * max(avatar_scale, 0.01), 0.0, dist);
     
     // Animate the twist over time
     float twist = effect * swirl_intensity * (time * swirl_speed);

@@ -126,6 +126,11 @@ pub struct GlobalState {
     /// Each avatar's running reactions: one of each kind, stacked (a swirl,
     /// a squish and a jolt together), oldest first
     pub avatar_reactions: RwLock<HashMap<String, Vec<AvatarReactionState>>>,
+    /// Where each reacting avatar's solid pixels are in its own frame
+    /// (x0, y0, x1, y1: 0..1 across its source), as they were before its
+    /// reactions began: a full-screen Theater Puppet is a small part of its
+    /// source, and reactions centre on it, sized to it
+    pub avatar_content: RwLock<HashMap<String, [f32; 4]>>,
 }
 
 impl GlobalState {
@@ -165,6 +170,7 @@ impl GlobalState {
             studio_pending_transform_changes: std::sync::atomic::AtomicBool::new(false),
             screen_shake: RwLock::new(None),
             avatar_reactions: RwLock::new(HashMap::new()),
+            avatar_content: RwLock::new(HashMap::new()),
         };
 
         // Initialize default client 0 (theater.lua) and client 1 (theater_manager.lua)
@@ -309,6 +315,19 @@ impl GlobalState {
             Some(i) => running[i] = new,
             None => running.push(new),
         }
+    }
+
+    /// Remembers where `target`'s avatar is in its source (see avatar_content)
+    /// unless reactions are already running: their own outline is deformed
+    pub fn remember_avatar_content(&self, target: &str, content: Option<[f32; 4]>) {
+        if !self.get_avatar_reactions(target).is_empty() {
+            return;
+        }
+        let mut all = self.avatar_content.write();
+        match content {
+            Some(c) => all.insert(target.to_string(), c),
+            None => all.remove(target),
+        };
     }
 
     /// `target`'s first running reaction (see `get_avatar_reactions`)
