@@ -351,6 +351,50 @@ fn text_with_choices(ui: &mut egui::Ui, label: &str, cmd: &mut Value, key: &str,
     changed
 }
 
+/// A tile's shape keys, `keys`: [{key, value}], each with its strength, one
+/// added, one taken off. An old redeem's single `key` + `key_value` becomes
+/// the first. `choices`: the GLB's keys. True when they changed
+fn tile_keys_ui(ui: &mut egui::Ui, cmd: &mut Value, choices: &[String]) -> bool {
+    let mut changed = false;
+    if let Some(m) = cmd.as_object_mut() {
+        let old = m.remove("key").and_then(|k| k.as_str().map(|s| s.trim().to_string())).filter(|k| !k.is_empty());
+        let old_value = m.remove("key_value").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        if !m.get("keys").is_some_and(|k| k.is_array()) {
+            m.insert("keys".into(), json!([]));
+        }
+        if let Some(k) = old {
+            m["keys"].as_array_mut().unwrap().insert(0, json!({ "key": k, "value": old_value }));
+            changed = true;
+        }
+    }
+    ui.label("Shape keys with it (fading with the crossfade):");
+    let list = cmd["keys"].as_array_mut().unwrap();
+    let mut remove = None;
+    for (i, entry) in list.iter_mut().enumerate() {
+        ui.push_id(("tile_key", i), |ui| {
+            if !entry.is_object() {
+                *entry = json!({ "key": "", "value": 1.0 });
+            }
+            ui.horizontal(|ui| {
+                changed |= text_with_choices(ui, "  Key:", entry, "key", choices, "its name in Blender, or {1}");
+                if ui.small_button("✖").on_hover_text("Take this key off").clicked() {
+                    remove = Some(i);
+                }
+            });
+            changed |= slider(ui, "Its strength", entry, "value", 0.0..=1.0, 1.0, "");
+        });
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+        changed = true;
+    }
+    if ui.small_button("➕ Shape key").on_hover_text("Another shape key held while the tile shows").clicked() {
+        list.push(json!({ "key": "", "value": 1.0 }));
+        changed = true;
+    }
+    changed
+}
+
 /// A choice among fixed (value, label) pairs; true when it changed
 fn choice(ui: &mut egui::Ui, label: &str, cmd: &mut Value, key: &str, options: &[(&str, &str)]) -> bool {
     let current = get_str(cmd, key, options[0].0).to_string();
@@ -572,12 +616,9 @@ pub fn editor_ui(ui: &mut egui::Ui, setting: &mut Option<Value>) -> bool {
                 }
             }
             changed |= choice(ui, "State:", cmd, "state", &[("on", "On"), ("off", "Off (back to its own)"), ("toggle", "Toggle")]);
-            // A shape key held while the tile shows (let go with it)
-            let k = keys(cmd);
-            changed |= text_with_choices(ui, "Shape key with it:", cmd, "key", &k, "empty: none");
-            if !get_str(cmd, "key", "").trim().is_empty() {
-                changed |= slider(ui, "Its strength", cmd, "key_value", 0.0..=1.0, 1.0, "");
-            }
+            // The shape keys held while the tile shows: they fade in and out
+            // with its crossfade, and go with it
+            changed |= tile_keys_ui(ui, cmd, &keys(cmd));
             // (A strength would slide the texture between tiles, not fade: the crossfade does that)
             if let Some(m) = cmd.as_object_mut() {
                 m.remove("value");
