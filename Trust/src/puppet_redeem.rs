@@ -407,7 +407,13 @@ pub fn editor_ui(ui: &mut egui::Ui, setting: &mut Option<Value>) -> bool {
     let names: Vec<String> = puppets.iter().filter_map(|p| p.get("source").and_then(|s| s.as_str()).map(String::from)).collect();
     changed |= text_with_choices(ui, "Puppet source:", cmd, "source", &names, "empty: every Puppet");
     let source = get_str(cmd, "source", "").to_string();
-    let puppet = puppets.iter().find(|p| p.get("source").and_then(|s| s.as_str()) == Some(source.as_str())).or(puppets.first());
+    // That Puppet's lists (none: the first's); a name not found shows none,
+    // never another Puppet's
+    let named = !source.trim().is_empty() && !source.contains('{');
+    let puppet = if named { puppets.iter().find(|p| p.get("source").and_then(|s| s.as_str()) == Some(source.trim())) } else { puppets.first() };
+    if named && puppet.is_none() && !puppets.is_empty() {
+        ui.label(egui::RichText::new(format!("No Puppet source called \"{}\" now: pick one from the List.", source.trim())).small().color(egui::Color32::from_rgb(234, 179, 8)));
+    }
     let list = |key: &str| -> Vec<String> {
         puppet.and_then(|p| p.get(key)).and_then(|a| a.as_array()).map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default()
     };
