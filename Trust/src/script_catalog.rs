@@ -2,7 +2,8 @@
 //! what it's for:
 //!  * reactions: shaders Theater runs on a target when it's hit (a
 //!    `shader_code = [[…]]` block; bite_vanish, swirl…),
-//!  * redeems: whole redeem types (`function on_redeem`; doom, snow_storm…),
+//!  * redeems: whole redeem types (`function on_redeem` in Lua, `fn on_redeem`
+//!    in Rhai: custom_rhai; doom, snow_storm…),
 //!  * filters: OBS filters — Lua ones OBS loads itself (Tools → Scripts) and
 //!    Rhai ones Theater hosts (script_filters).
 //!
@@ -113,6 +114,12 @@ pub fn read_entry(path: &Path) -> Option<ScriptEntry> {
             if entry.is(Kind::Reaction) {
                 entry.reaction_settings = crate::obs_source::extract_default_floats_from_lua(&source);
             }
+        }
+        // A Rhai redeem script (custom_rhai): not a filter; its sliders
+        Lang::Rhai if crate::custom_rhai::is_redeem(&source) => {
+            entry.kinds = vec![Kind::Redeem];
+            entry.problem = crate::custom_rhai::check(&source).err().map(|e| e.lines().next().unwrap_or_default().to_string());
+            entry.sliders = crate::studio_app::script_sliders(&source);
         }
         Lang::Rhai => {
             entry.kinds = vec![Kind::Filter];

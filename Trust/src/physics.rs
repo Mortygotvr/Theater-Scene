@@ -843,6 +843,15 @@ pub struct CachedImagePixels {
 
 static REDEEM_PIXEL_CACHE: parking_lot::Mutex<Option<std::collections::HashMap<u32, std::sync::Arc<CachedImagePixels>>>> = parking_lot::Mutex::new(None);
 
+/// Redeems whose picture changed since it was last drawn: the renderer makes
+/// their textures again
+static STALE_REDEEM_TEXTURES: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+
+/// The redeems whose textures to drop (asked once: it's theirs then)
+pub(crate) fn take_stale_redeem_textures() -> Vec<u32> {
+    std::mem::take(&mut *STALE_REDEEM_TEXTURES.lock())
+}
+
 /// The picture a redeem's own file (redeems\<key>.json) names, if any.
 pub(crate) fn redeem_image_src(key: &str) -> Option<String> {
     let file = std::fs::File::open(crate::paths::redeem_file(key)?).ok()?;
@@ -1022,6 +1031,9 @@ impl PhysicsEngine {
         let img_src = pkg.image_src.clone().or_else(|| pkg.image_src_alt.clone());
         if let Some(src) = img_src {
             if !src.is_empty() {
+                if self.redeem_images.get(&redeem_id).is_some_and(|had| *had != src) {
+                    STALE_REDEEM_TEXTURES.lock().push(redeem_id);
+                }
                 self.redeem_images.insert(redeem_id, src.clone());
                 store_redeem_pixels(redeem_id, &src);
             }
@@ -1808,6 +1820,8 @@ impl PhysicsEngine {
         self.throwables.clear();
         self.particles.clear();
         self.recent_impacts.clear();
+        // Their numbers go to other redeems next
+        STALE_REDEEM_TEXTURES.lock().extend(self.id_to_redeem_key.keys());
         self.redeem_key_to_id.clear();
         self.id_to_redeem_key.clear();
         self.redeem_images.clear();
@@ -1820,6 +1834,25 @@ impl PhysicsEngine {
 
 #[cfg(test)]
 mod tests {
+    /// A redeem's picture changed in the Studio shows on its next throw, not
+    /// after a restart; the same picture again isn't made again
+    #[test]
+    fn a_changed_picture_is_drawn_anew() {
+        let mut e = super::PhysicsEngine::new();
+        let throw = |e: &mut super::PhysicsEngine, src: &str| {
+            let pkg = super::SpawnPackage { redeem_key: Some("anvil".into()), image_src_alt: Some(src.into()), ..Default::default() };
+            e.spawn(pkg, 1920.0, 1080.0);
+            super::take_stale_redeem_textures()
+        };
+        super::take_stale_redeem_textures();
+        assert!(throw(&mut e, "data:image/png;base64,AAAA").is_empty(), "the first time: nothing to drop");
+        assert!(throw(&mut e, "data:image/png;base64,AAAA").is_empty(), "the same picture");
+        let id = e.redeem_key_to_id["anvil"];
+        assert_eq!(throw(&mut e, "data:image/png;base64,BBBB"), [id]);
+        e.clear();
+        assert_eq!(super::take_stale_redeem_textures(), [id], "its number is another redeem's next");
+    }
+
     #[test]
     fn every_enabled_style_fires_together_each_at_its_own_time() {
         use super::{ImpactReactionConfig, ImpactReactionKind, ShakeTiming};

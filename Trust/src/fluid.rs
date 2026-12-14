@@ -54,6 +54,22 @@ pub struct SphConfig {
     pub color2_a: f32,
     /// % of particles that pass through hitbox vs slide around
     pub drip_through_percent: f32,
+    /// Splash (0 to 1): how lively the water is (FLIP's share; see liquid)
+    pub splash: f32,
+    /// Cling: how hard the avatar holds water to it (pixels/frame²)
+    pub cling: f32,
+    /// Skin drag: the share of its speed water running over the avatar
+    /// loses each frame
+    pub skin_drag: f32,
+    /// Pressure (0 to 1.8): 1 water that can't be squeezed, less squishy,
+    /// more springy (see liquid::Settings)
+    pub pressure: f32,
+    /// Resolution (0.5 to 4): how many of the liquid's drops make one of the
+    /// redeem's, against the default. More: finer, sheets and thin streams
+    /// stay whole; costs more
+    pub resolution: f32,
+    /// Surface tension (0 to 3): how hard the water holds together
+    pub tension: f32,
     /// Spawn spread width in pixels
     pub fluid_width: f32,
     /// Expanding beam cone spread width in pixels at target
@@ -71,6 +87,19 @@ pub struct SphConfig {
     /// water actually accumulate and stay put (e.g. filling a cup/recipient)
     /// instead of every particle dissolving a few seconds after landing.
     pub no_decay: bool,
+    /// The target is a container (a jar's mask): its solid pixels are walls
+    /// and floor, drops pile up inside it and move with it
+    pub contain: bool,
+    /// A drop's radius in the liquid (how near a wall comes, half the spacing
+    /// of water at rest), times its size × the blob size × 0.25 (`edge`)
+    pub contain_edge: f32,
+    /// How far the drops keep from a mask's edge, on the same scale as
+    /// `contain_edge` (None: the same as it)
+    pub wall_gap: Option<f32>,
+    /// In a container: another target its drops land on too (the avatar in
+    /// the jar), but `drip_through_percent` of them pass over it (in front
+    /// of it). The container's own walls hold every drop.
+    pub contain_also: Option<String>,
     /// Per-redeem metaball rendering look (texture/scale/refraction/edge
     /// style/blob size) — see `WaterVisualSettings`.
     pub water_visual: WaterVisualSettings,
@@ -101,6 +130,12 @@ impl Default for SphConfig {
             color_a: 0.95,
             color2_a: 0.85,
             drip_through_percent: 50.0,
+            splash: 0.95,
+            cling: 0.3,
+            skin_drag: 0.12,
+            pressure: 1.0,
+            resolution: 1.0,
+            tension: 1.0,
             fluid_width: 30.0,
             cone_spread: 30.0,
             stream_mode: "grid".to_string(),
@@ -108,6 +143,10 @@ impl Default for SphConfig {
             shake: crate::physics::ShakeConfig::default(),
             impact_reaction: crate::physics::ImpactReactionConfig::default(),
             no_decay: false,
+            contain: false,
+            contain_edge: 0.45,
+            wall_gap: None,
+            contain_also: None,
             water_visual: WaterVisualSettings::default(),
             redeem_key: None,
             contact_sound: None,
@@ -138,6 +177,15 @@ pub struct WaterVisualSettings {
     pub refraction_strength: f32,
     pub round_edge: bool,
     pub metaball_size: f32,
+    /// An opaque liquid (milk, paint): its own colour only, nothing of the
+    /// scene behind it showing through (`waterOpaque`)
+    pub opaque: bool,
+    /// The colour its shaded side turns to (`shadowR/G/B`, 0-255), instead
+    /// of its own colour darkened
+    pub shadow: Option<[f32; 3]>,
+    /// The field inside water at rest (set by its engine, see
+    /// `rest_fullness`): the renderer's measure of how thick it is
+    pub fullness: f32,
 }
 
 impl Default for WaterVisualSettings {
@@ -150,6 +198,9 @@ impl Default for WaterVisualSettings {
             refraction_strength: 350.0,
             round_edge: false,
             metaball_size: 9.5,
+            opaque: false,
+            shadow: None,
+            fullness: 2.5,
         }
     }
 }
@@ -169,6 +220,32 @@ pub fn register_water_visual_settings(settings: WaterVisualSettings) -> u32 {
     }
     reg.push(settings);
     (reg.len() - 1) as u32
+}
+
+/// The renderer's field inside water at rest: drops `edge` of their drawn
+/// radius apart (a hexagonal pack), each adding (1 - d²)³ out to its drawn
+/// radius (filters/metaball.effect's kernel)
+/// How far a drop's kernel reaches, in its drawn radii: the surface (where
+/// the field is the shader's threshold) then sits about where the drawn
+/// drops' edges are
+pub const SURFACE_REACH: f32 = 1.35;
+
+pub fn rest_fullness(edge: f32) -> f32 {
+    let s = edge.max(0.15);
+    let rows = (1.0 / (s * 0.866)).ceil() as i32 + 1;
+    let mut sum = 0.0f32;
+    for row in -rows..=rows {
+        let y = row as f32 * s * 0.866;
+        let shift = if row.rem_euclid(2) == 1 { s * 0.5 } else { 0.0 };
+        for col in -rows - 1..=rows + 1 {
+            let x = col as f32 * s + shift;
+            let d2 = x * x + y * y;
+            if d2 < 1.0 {
+                sum += (1.0 - d2).powi(3);
+            }
+        }
+    }
+    sum
 }
 
 pub fn water_visual_settings(idx: u32) -> Option<WaterVisualSettings> {
@@ -307,6 +384,26 @@ impl SphConfig {
             c.duration_ms = if v > 0.0 && v < 50.0 { (v * 1000.0) as f32 } else { v as f32 };
         }
 
+        if let Some(v) = m.get("waterSplash").or_else(|| m.get("water_splash")).and_then(|v| v.as_f64()) {
+            c.splash = (v as f32).clamp(0.0, 0.99);
+        }
+        if let Some(v) = m.get("waterCling").or_else(|| m.get("water_cling")).and_then(|v| v.as_f64()) {
+            c.cling = (v as f32).clamp(0.0, 2.0);
+        }
+        if let Some(v) = m.get("waterSkinDrag").or_else(|| m.get("water_skin_drag")).and_then(|v| v.as_f64()) {
+            c.skin_drag = (v as f32).clamp(0.0, 1.0);
+        }
+
+        if let Some(v) = m.get("waterPressure").or_else(|| m.get("water_pressure")).and_then(|v| v.as_f64()) {
+            c.pressure = (v as f32).clamp(0.0, 1.8);
+        }
+        if let Some(v) = m.get("waterTension").or_else(|| m.get("water_tension")).and_then(|v| v.as_f64()) {
+            c.tension = (v as f32).clamp(0.0, 3.0);
+        }
+        if let Some(v) = m.get("waterResolution").or_else(|| m.get("water_resolution")).and_then(|v| v.as_f64()) {
+            c.resolution = (v as f32).clamp(0.5, 4.0);
+        }
+
         if let Some(v) = m.get("dripThroughPercent")
             .or_else(|| m.get("drip_through_percent"))
             .or_else(|| m.get("dripThrough"))
@@ -360,6 +457,18 @@ impl SphConfig {
         {
             c.no_decay = v;
         }
+        if let Some(v) = m.get("contain").and_then(|v| v.as_bool()) {
+            c.contain = v;
+        }
+        if let Some(v) = m.get("also_hit").or_else(|| m.get("contain_also")).and_then(|v| v.as_str()) {
+            c.contain_also = (!v.is_empty()).then(|| v.to_string());
+        }
+        if let Some(v) = m.get("edge").or_else(|| m.get("contain_edge")).and_then(|v| v.as_f64()) {
+            c.contain_edge = (v as f32).clamp(0.0, 5.0);
+        }
+        if let Some(v) = m.get("waterWallGap").or_else(|| m.get("water_wall_gap")).and_then(|v| v.as_f64()) {
+            c.wall_gap = Some((v as f32).clamp(0.0, 5.0));
+        }
 
         // 3. Metaball visual look properties
         if let Some(v) = m.get("waterTexturePath")
@@ -411,6 +520,16 @@ impl SphConfig {
             .and_then(|v| v.as_f64())
         {
             c.water_visual.refraction_strength = v as f32;
+        }
+
+        if let Some(v) = m.get("waterOpaque").or_else(|| m.get("opaque")).and_then(|v| v.as_bool()) {
+            c.water_visual.opaque = v;
+        }
+        {
+            let channel = |k: &str| m.get(k).and_then(|v| v.as_f64()).map(|v| if v > 1.0 { (v as f32 / 255.0).clamp(0.0, 1.0) } else { v as f32 });
+            if let (Some(r), Some(g), Some(b)) = (channel("shadowR"), channel("shadowG"), channel("shadowB")) {
+                c.water_visual.shadow = Some([r, g, b]);
+            }
         }
 
         if let Some(v) = m.get("waterRoundEdge")
@@ -681,23 +800,39 @@ impl SphConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Particle
+// Drop
 // ---------------------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub struct SphParticle {
     pub x: f32,
     pub y: f32,
+    /// Pixels per frame (60 a second)
     pub vx: f32,
     pub vy: f32,
+    /// How big it's drawn (its metaball's base size)
     pub size: f32,
     pub is_foam: bool,
-    pub is_dripping: bool,
+    /// It has touched the target (counted, its sound played)
     pub has_collided: bool,
-    /// 0 = unassigned, 1 = through, 2 = around
+    /// What it does on the avatar: 1 runs down over its front (the
+    /// Drip-Through share), 2 meets it and flows round it; in a container,
+    /// 3 spilled (it landed outside it: it falls past it)
     pub drip_behavior: u8,
-    pub wobble_speed: f32,
+    /// How fast it fades once it fades (per frame)
     pub decay: f32,
     pub life: f32,
+    /// Resting on a mask: which (0 the target's, 1 `contain_also`'s) and its
+    /// place in the mask's own pixels, so it moves with it
+    pub anchor: Option<(u8, f32, f32)>,
+    /// Touching a wall or on a body this frame
+    pub touching: bool,
+}
+
+impl SphParticle {
+    /// A drop at (x, y) going (vx, vy), drawn `size` big, meeting the avatar
+    pub fn new(x: f32, y: f32, vx: f32, vy: f32, size: f32) -> Self {
+        Self { x, y, vx, vy, size, is_foam: false, has_collided: false, drip_behavior: 2, decay: 0.005, life: 1.0, anchor: None, touching: false }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -711,8 +846,39 @@ pub struct FluidImpact {
     pub intensity: f32,
 }
 
+/// A frame at 60 a second (ms)
+const FRAME_MS: f32 = 1000.0 / 60.0;
+/// A container's walls: the share of its speed along them a drop loses each frame
+const CONTAINER_FRICTION: f32 = 0.04;
+/// The share of its speed a drop loses landing on the avatar's front
+const LANDING: f32 = 0.6;
+/// The liquid's own resolution: a redeem's drop is split into drops this big
+/// when drawn (blob radius, pixels), the same water in all...
+const LIQUID_DROP: f32 = 20.0;
+/// ...into at most this many each, and never more than this many in all
+const MOST_SPLIT: usize = 32;
+const LIQUID_BUDGET: usize = 3000;
+
+/// A wall's distance field, kept up to date with its mask (None without one)
+fn refresh(slot: &mut Option<crate::liquid::Field>, mask: Option<&crate::tracker::CollisionMask>) {
+    let Some(m) = mask else {
+        *slot = None;
+        return;
+    };
+    let ok = match slot {
+        Some(f) => f.update(m),
+        None => {
+            *slot = crate::liquid::Field::new(m);
+            slot.is_some()
+        }
+    };
+    if !ok {
+        *slot = None;
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Engine (Faithful native Rust port of WebGLWaterStream.js)
+// Engine: a stream of water, its drops a liquid (liquid.rs)
 // ---------------------------------------------------------------------------
 pub struct SphEngine {
     /// Unique instance ID across all active fluid engines — exported in the
@@ -746,6 +912,11 @@ pub struct SphEngine {
 
     rng: Rng,
 
+    /// The walls' distance fields: the target's mask, `contain_also`'s
+    fields: [Option<crate::liquid::Field>; 2],
+    /// Each of the redeem's drops is this many in the liquid (see LIQUID_DROP)
+    split: usize,
+
     /// Debounce timer in milliseconds since contact sound was last played on this stream
     pub contact_sound_timer: f32,
     /// Whether contact sound has triggered at least once (for first-only mode)
@@ -767,8 +938,18 @@ impl SphEngine {
         config: SphConfig,
         seed: u64,
     ) -> Self {
-        let visual_settings_idx = register_water_visual_settings(config.water_visual.clone());
+        let mut visual = config.water_visual.clone();
+        visual.fullness = rest_fullness(config.contain_edge / SURFACE_REACH);
+        let visual_settings_idx = register_water_visual_settings(visual);
         let redeem_key = config.redeem_key.clone();
+        // The redeem's drop, drawn: split so each piece is LIQUID_DROP across
+        // (area kept; finer by the resolution), within the budget
+        let res = config.resolution.clamp(0.5, 4.0);
+        let drawn = config.h * 0.9 * config.water_visual.metaball_size * 0.5;
+        let split = ((drawn / LIQUID_DROP).powi(2) * res).round() as usize;
+        let split = split
+            .clamp(1, (MOST_SPLIT as f32 * res) as usize)
+            .min(((LIQUID_BUDGET as f32 * res) as usize / config.particle_count.max(1)).max(1));
         Self {
             id,
             redeem_key,
@@ -785,6 +966,8 @@ impl SphEngine {
             recent_impacts: Vec::with_capacity(32),
             visual_settings_idx,
             rng: Rng::new(seed),
+            fields: [None, None],
+            split,
             contact_sound_timer: 0.0,
             has_played_contact_sound: false,
             target_contacts: 0,
@@ -796,8 +979,25 @@ impl SphEngine {
         std::mem::take(&mut self.recent_impacts)
     }
 
+    /// A drop's radius in the liquid: how near a wall comes, half the spacing
+    /// of water at rest. A share (the drop edge) of the blob it's drawn as.
+    pub fn drop_radius(&self) -> f32 {
+        (self.drawn_radius() * self.config.contain_edge).max(1.5)
+    }
+
+    /// How far the drops' middles keep from a mask's edge (canvas pixels):
+    /// its own setting, so the drops pack closer or looser without moving
+    /// off the walls
+    pub fn wall_gap(&self) -> f32 {
+        self.config.wall_gap.map_or_else(|| self.drop_radius(), |g| self.drawn_radius() * g)
+    }
+
+    fn drawn_radius(&self) -> f32 {
+        self.config.h * 0.9 / (self.split as f32).sqrt() * self.config.water_visual.metaball_size * 0.25
+    }
+
     // -----------------------------------------------------------------------
-    // Emission (Exact WebGLWaterStream.js trajectory & gravity compensation)
+    // Emission: the stream's aim (an arc to the target, or a fall from above)
     // -----------------------------------------------------------------------
     fn emit_particle(&mut self, frame_fraction: f32) {
         let mut px: f32;
@@ -806,7 +1006,6 @@ impl SphEngine {
         let mut pvy: f32;
 
         let gravity_val = self.config.gravity;
-        let visc = self.config.viscosity.clamp(0.05, 2.0);
 
         let r = self.rng.next_f32();
         let r2 = self.rng.next_f32();
@@ -818,22 +1017,17 @@ impl SphEngine {
         let cone_spread = self.config.cone_spread.max(0.0);
 
         // Overall travel speed — separate from gravity (which only shapes the
-        // arc's curve, not how long the trip takes) and viscosity (which only
-        // drags free-flight/settled motion after emission). Without this,
-        // "how fast the water actually moves" had no real control at all —
-        // the grid-mode travel time was a hardcoded `dist / 22.0`, entirely
-        // independent of every other slider, so lowering gravity expecting
-        // slower water did nothing.
+        // arc's curve, not how long the trip takes) and viscosity.
         let speed = self.config.stream_speed.max(0.05);
 
         if self.config.stream_mode == "top" {
-            // Drop straight down directly from the avatar's X coordinate with user-configured spread
+            // Straight down over the target, the nozzle's width across
             px = self.target_x + (r - 0.5) * nozzle_spread;
             py = -30.0;
             pvx = (r3 - 0.5) * (cone_spread * 0.03);
             pvy = (8.0 + r4 * 2.0) * speed;
         } else {
-            // Exact kinematic ballistic beam trajectory with independent nozzle spread and target cone spread
+            // A ballistic arc from the nozzle to the target, spread over the cone
             let sx = self.start_x + (r3 - 0.5) * nozzle_spread;
             let sy = self.start_y + (r4 - 0.5) * (nozzle_spread * 0.5);
             let tx = self.target_x + (r - 0.5) * cone_spread;
@@ -841,19 +1035,9 @@ impl SphEngine {
             let dx = tx - sx;
             let dy = ty - sy;
             let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-            // `time_frames` is the arc's SHAPE reference — distance only, not
-            // speed — solved once for a fixed gravity `g` exactly like
-            // before speed existed. Squeezing this by `speed` directly (the
-            // earlier approach) shrank the flight duration but kept gravity's
-            // influence sized for a *shorter* window, which mathematically
-            // flattens the arc as speed increases (less time in the air needs
-            // less upward launch to counter the same gravity). Instead, scale
-            // the resulting velocity by `speed` (below) and scale gravity
-            // itself by `speed²` for the actual simulation (see
-            // `effective_gravity` and its use in `step`) — that's the
-            // physically exact way to trace the *same shaped* path faster or
-            // slower, the way scrubbing playback speed on a video doesn't
-            // change what's in frame, just how fast you get there.
+            // The arc's shape from the distance alone; `speed` scales the
+            // velocity and gravity by speed² (see step), so a faster stream
+            // traces the same arc sooner
             let time_frames = (dist / 22.0).clamp(10.0, 60.0).round();
             let g = gravity_val;
 
@@ -863,14 +1047,12 @@ impl SphEngine {
             py = sy;
         }
 
-        // Sub-frame physics interpolation — uses the same speed²-scaled
-        // gravity as the main step loop (see `effective_gravity` there) so
-        // this first partial frame is consistent with every frame after it.
+        // Where it is within this frame
         let dt = frame_fraction;
         let g = gravity_val * speed * speed;
-        px = px + pvx * dt;
-        py = py + pvy * dt + 0.5 * g * dt * dt;
-        pvy = pvy + g * dt;
+        px += pvx * dt;
+        py += pvy * dt + 0.5 * g * dt * dt;
+        pvy += g * dt;
 
         let is_foam = r4 < 0.2;
         let (size, decay) = if is_foam {
@@ -878,27 +1060,42 @@ impl SphEngine {
         } else {
             (self.config.h * (0.75 + r5 * 0.35), 0.005 + r3 * 0.006)
         };
+        // The Drip-Through share runs down over the avatar's front
+        let behavior = if self.rng.next_f32() * 100.0 < self.config.drip_through_percent { 1 } else { 2 };
 
-        let particle_life = (1.0 - (decay * dt)).max(0.01);
-
+        // One of the liquid's smaller drops (a share of the redeem's drop:
+        // they come out one after another, a continuous stream)
         self.particles.push(SphParticle {
             x: px,
             y: py,
             vx: pvx,
             vy: pvy,
-            size,
+            size: size / (self.split as f32).sqrt(),
             is_foam,
-            is_dripping: false,
             has_collided: false,
-            drip_behavior: 0,
-            wobble_speed: self.rng.next_f32(),
+            drip_behavior: behavior,
             decay,
-            life: particle_life,
+            life: (1.0 - decay * dt).max(0.01),
+            anchor: None,
+            touching: false,
         });
     }
 
+    fn play_contact_sound(&mut self) {
+        if let Some(ref snd) = self.config.contact_sound {
+            if !snd.is_empty()
+                && (!self.config.contact_sound_first_only || !self.has_played_contact_sound)
+                && self.contact_sound_timer <= 0.0
+            {
+                crate::play_sound_str(snd);
+                self.has_played_contact_sound = true;
+                self.contact_sound_timer = self.config.contact_sound_cooldown_ms.max(20.0);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // Step (Exact WebGLWaterStream.js update loop)
+    // Step
     // -----------------------------------------------------------------------
     pub fn step(
         &mut self,
@@ -909,38 +1106,25 @@ impl SphEngine {
         slots: &HashMap<usize, String>,
         masks: &HashMap<String, crate::tracker::CollisionMask>,
     ) {
+        use crate::liquid::{Film, Settings, Shape, Wall};
         if self.dead {
             return;
         }
 
         self.elapsed_ms += dt_ms;
         self.contact_sound_timer = (self.contact_sound_timer - dt_ms).max(0.0);
-
-        let visc: f32 = self.config.viscosity.clamp(0.05, 2.0);
-        let gravity_val: f32 = self.config.gravity;
+        let frames = (dt_ms / FRAME_MS).clamp(0.25, 3.0);
         let speed: f32 = self.config.stream_speed.max(0.05);
-        // See emit_particle's comment: to trace the SAME shaped arc faster or
-        // slower (not a flatter/steeper one), gravity during actual free-air
-        // flight must scale by speed² to match the velocity scaled by speed
-        // at emission — exact same reasoning as playback speed on a video.
-        let effective_gravity: f32 = gravity_val * speed * speed;
+        // A faster stream traces the same arc: gravity by speed² (see emit_particle)
+        let effective_gravity: f32 = self.config.gravity * speed * speed;
 
-        // `hitboxes`/`slots`/`masks` are already locked by the caller
-        // (EffectsManager::step, itself called while the OBS tick/Studio
-        // frame already holds these read guards) — re-locking them here via
-        // `crate::state::get_state()` used to be a same-thread recursive
-        // read. parking_lot's RwLock is writer-fair, so if a writer (e.g.
-        // the Studio's own hitbox/mask rescan) queued in the gap between the
-        // outer and inner lock, the inner read would block behind it while
-        // the writer blocked behind the still-held outer read — a
-        // self-deadlock that froze both OBS and the Studio window, and got
-        // more likely the more simultaneous fluid streams (heavier per-frame
-        // SPH work = wider window) were running. Use the passed-in
-        // references instead of ever re-locking.
+        // `hitboxes`/`slots`/`masks` are already locked by the caller: never
+        // re-lock them here (a same-thread recursive read can deadlock
+        // behind a queued writer)
         let hb = crate::resolve_target_hitbox(&self.target_name, slots, hitboxes).map(|(_, v)| v);
         let target_mask = crate::resolve_target_mask(&self.target_name, slots, masks).map(|(_, v)| v);
 
-        // 1. Sync real-time geometric target center from hitbox bounds BEFORE emission
+        // The target's middle now, before emitting
         if let Some(h) = hb {
             if h.active && h.world_center_x > 0.0 && h.world_center_y > 0.0 {
                 self.target_x = h.world_center_x;
@@ -951,10 +1135,31 @@ impl SphEngine {
             }
         }
 
-        // 2. Emission matching JS emitRateMs = fluidCount / fluidDuration
+        // The walls now: the target's mask, and in a container the avatar's
+        let also_mask = if self.config.contain {
+            self.config.contain_also.as_deref().and_then(|n| crate::resolve_target_mask(n, slots, masks)).map(|(_, m)| m)
+        } else {
+            None
+        };
+        refresh(&mut self.fields[0], target_mask);
+        refresh(&mut self.fields[1], also_mask);
+
+        // Drops resting on a mask move with it
+        for p in self.particles.iter_mut() {
+            if let Some((which, lx, ly)) = p.anchor {
+                match &self.fields[which as usize] {
+                    Some(f) => (p.x, p.y) = f.to_world(lx, ly),
+                    None => p.anchor = None,
+                }
+            }
+        }
+
+        // Emission: particle_count drops over the duration, each as `split`
+        // of the liquid's, one after another
         if self.elapsed_ms < self.config.duration_ms {
-            let emit_rate = self.config.particle_count as f32 / self.config.duration_ms.max(1.0);
-            let target_emitted = (self.elapsed_ms * emit_rate).min(self.config.particle_count as f32) as usize;
+            let total = (self.config.particle_count * self.split) as f32;
+            let emit_rate = total / self.config.duration_ms.max(1.0);
+            let target_emitted = (self.elapsed_ms * emit_rate).min(total) as usize;
             let to_emit = target_emitted.saturating_sub(self.emitted_count);
             for i in 0..to_emit {
                 let frac = (i as f32 + 0.5) / (to_emit as f32).max(1.0);
@@ -963,301 +1168,160 @@ impl SphEngine {
             }
         }
 
-        // 3. SPH Inter-Particle Hydrodynamics (Particle-Particle Pressure Repulsion & Viscous Drag)
-        let n_particles = self.particles.len();
-        let mut sph_fx = vec![0.0f32; n_particles];
-        let mut sph_fy = vec![0.0f32; n_particles];
-
-        if n_particles > 1 {
-            let h_radius = (self.config.h * 1.8).clamp(12.0, 60.0);
-            let h2 = h_radius * h_radius;
-            let cell_size = h_radius;
-            let inv_cell = 1.0 / cell_size;
-
-            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n_particles);
-            for (i, p) in self.particles.iter().enumerate() {
-                let cx = (p.x * inv_cell).floor() as i32;
-                let cy = (p.y * inv_cell).floor() as i32;
-                grid.entry((cx, cy)).or_default().push(i);
+        // The liquid
+        let radius = self.drop_radius();
+        let wall_gap = self.wall_gap();
+        let contain = self.config.contain && self.fields[0].is_some();
+        let target_shape: Option<Shape> = match &self.fields[0] {
+            Some(f) => Some(Shape::Mask(f)),
+            None => hb.filter(|h| h.active && h.world_width > 0.0).map(|h| Shape::Ellipse {
+                cx: self.target_x,
+                cy: self.target_y,
+                a: (h.world_width * 0.35).max(20.0),
+                b: (h.world_height * 0.35).max(20.0),
+            }),
+        };
+        let mut walls: Vec<Wall> = Vec::with_capacity(2);
+        let mut film: Option<Film> = None;
+        if contain {
+            if let Some(f) = &self.fields[0] {
+                walls.push(Wall { shape: Shape::Mask(f), holds: |b| b != 3, friction: CONTAINER_FRICTION, adhesion: 0.0 });
             }
-
-            let mut densities = vec![1.0f32; n_particles];
-            let mut pressures = vec![0.0f32; n_particles];
-
-            // SPH Density Pass
-            for (i, p) in self.particles.iter().enumerate() {
-                let cx = (p.x * inv_cell).floor() as i32;
-                let cy = (p.y * inv_cell).floor() as i32;
-
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if let Some(neighbors) = grid.get(&(cx + dx, cy + dy)) {
-                            for &j in neighbors {
-                                if i >= j { continue; }
-                                let other = &self.particles[j];
-                                let rx = p.x - other.x;
-                                let ry = p.y - other.y;
-                                let r2 = rx * rx + ry * ry;
-                                if r2 < h2 && r2 > 0.001 {
-                                    let r = r2.sqrt();
-                                    let q = 1.0 - (r / h_radius);
-                                    let w = q * q * q;
-                                    densities[i] += w;
-                                    densities[j] += w;
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(f) = &self.fields[1] {
+                walls.push(Wall { shape: Shape::Mask(f), holds: |b| b == 2, friction: self.config.skin_drag, adhesion: self.config.cling });
+                // In the jar too, the Drip-Through share lands on the avatar's
+                // front and covers it (running down it to the jar's floor)
+                film = Some(Film { shape: Shape::Mask(f), holds: |b| b == 1, drag: self.config.skin_drag, cling: self.config.cling, landing: LANDING });
             }
-
-            // SPH Pressure Pass (Tait's Equation of State for Water)
-            let rest_density = self.config.rest_density.max(0.5);
-            let k_press = (self.config.pressure_k * 0.0015).clamp(0.01, 0.5);
-            for i in 0..n_particles {
-                let d = densities[i];
-                if d > rest_density {
-                    pressures[i] = (d - rest_density) * k_press;
-                }
-            }
-
-            // SPH Pressure Gradient & Viscous Momentum Sharing Pass
-            for (i, p) in self.particles.iter().enumerate() {
-                let cx = (p.x * inv_cell).floor() as i32;
-                let cy = (p.y * inv_cell).floor() as i32;
-
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if let Some(neighbors) = grid.get(&(cx + dx, cy + dy)) {
-                            for &j in neighbors {
-                                if i >= j { continue; }
-                                let other = &self.particles[j];
-                                let rx = p.x - other.x;
-                                let ry = p.y - other.y;
-                                let r2 = rx * rx + ry * ry;
-                                if r2 < h2 && r2 > 0.001 {
-                                    let r = r2.sqrt();
-                                    let q = 1.0 - (r / h_radius);
-                                    // SPH Repulsion ONLY between particles that have BOTH hit the target/surface
-                                    let both_collided = p.has_collided && other.has_collided;
-                                    let p_term = if both_collided {
-                                        (pressures[i] + pressures[j]) * 0.5 * q
-                                    } else {
-                                        0.0 // No mid-air explosion or premature stream scattering
-                                    };
-                                    let nx = rx / r;
-                                    let ny = ry / r;
-
-                                    // Hydrodynamic repulsion force (pushes clustered water particles apart subtly)
-                                    let fx = nx * p_term;
-                                    let fy = ny * p_term;
-
-                                    // Viscous smoothing (fluid cohesive shear drag)
-                                    let dvx = (other.vx - p.vx) * (visc * 0.10 * q);
-                                    let dvy = (other.vy - p.vy) * (visc * 0.10 * q);
-
-                                    sph_fx[i] += fx + dvx;
-                                    sph_fy[i] += fy + dvy;
-                                    sph_fx[j] -= fx - dvx;
-                                    sph_fy[j] -= fy - dvy;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        } else if let Some(s) = target_shape {
+            walls.push(Wall { shape: s, holds: |b| b == 2, friction: self.config.skin_drag, adhesion: self.config.cling });
+            // The Drip-Through share lands on the avatar's front and covers it
+            film = Some(Film { shape: s, holds: |b| b == 1, drag: self.config.skin_drag, cling: self.config.cling, landing: LANDING });
         }
-
-        for (i, p) in self.particles.iter_mut().enumerate() {
-            // Apply controlled SPH inter-particle spreading forces ONLY to collided surface particles
-            if n_particles > 1 && p.has_collided {
-                p.vx += sph_fx[i].clamp(-0.25, 0.25);
-                p.vy += sph_fy[i].clamp(-0.25, 0.25);
+        // An invisible floor along the screen's bottom edge holds the water
+        // (an avatar or a jar running off the screen keeps what's on it) for
+        // as long as there is any: it fades away on its own. Water that
+        // never fades (a jar being filled) only while its jar is there
+        let floor = (canvas_h > 100.0 && !(self.config.no_decay && self.fields[0].is_none() && self.elapsed_ms >= self.config.duration_ms))
+            .then(|| Wall { shape: Shape::Floor { y: canvas_h }, holds: |_| true, friction: CONTAINER_FRICTION, adhesion: 0.0 });
+        walls.extend(floor);
+        // The water on the body's front: held by the jar's walls (first, as
+        // for the rest: what it met reads the same), and the floor
+        let mut front_walls: Vec<Wall> = Vec::with_capacity(2);
+        if contain {
+            front_walls.extend(walls.first().copied());
+        }
+        front_walls.extend(floor);
+        let settings = Settings { radius, wall_gap, gravity: effective_gravity, viscosity: self.config.viscosity, splash: self.config.splash, pressure: self.config.pressure, tension: self.config.tension };
+        // Two layers when there's a body's front: the water on it (the body
+        // a surface under it) and the water round it (the body a wall)
+        let met = match film.as_ref() {
+            Some(f) => {
+                let (mut front, mut round): (Vec<SphParticle>, Vec<SphParticle>) =
+                    std::mem::take(&mut self.particles).into_iter().partition(|p| (f.holds)(p.drip_behavior));
+                let mut met = crate::liquid::simulate(&mut round, frames, &settings, &walls, None);
+                met.extend(crate::liquid::simulate(&mut front, frames, &settings, &front_walls, Some(f)));
+                self.particles = round;
+                self.particles.extend(front);
+                met
             }
+            None => crate::liquid::simulate(&mut self.particles, frames, &settings, &walls, None),
+        };
 
-            let mut on_target = false;
-            if let Some(h) = hb {
-                if h.active {
-                    if let Some(m) = target_mask {
-                        if p.x >= h.world_x && p.x <= h.world_x + h.world_width
-                            && p.y >= h.world_y && p.y <= h.world_y + h.world_height
-                        {
-                            on_target = m.is_solid_world(p.x, p.y);
-                        }
-                    } else {
-                        // Without alpha mask: hit when entering vicinity of target center
-                        let c_x = if h.world_center_x > 0.0 { h.world_center_x } else { h.world_x + h.world_width * 0.5 };
-                        let c_y = if h.world_center_y > 0.0 { h.world_center_y } else { h.world_y + h.world_height * 0.5 };
-                        let half_w = (h.world_width * 0.35).max(20.0);
-                        let half_h = (h.world_height * 0.35).max(20.0);
-                        if (p.x - c_x).abs() <= half_w && (p.y - c_y).abs() <= half_h {
-                            on_target = true;
-                        }
-                    }
-                }
-            }
-
-            if on_target {
-                p.has_collided = true;
-                if !p.is_dripping {
-                    p.is_dripping = true;
-                    self.target_contacts += 1;
-
-                    // Play contact sound if configured and debounce timer elapsed
-                    if let Some(ref snd) = self.config.contact_sound {
-                        if !snd.is_empty()
-                            && (!self.config.contact_sound_first_only || !self.has_played_contact_sound)
-                            && self.contact_sound_timer <= 0.0
-                        {
-                            crate::play_sound_str(snd);
-                            self.has_played_contact_sound = true;
-                            self.contact_sound_timer = self.config.contact_sound_cooldown_ms.max(20.0);
-                        }
-                    }
-
-                    let r = self.rng.next_f32();
-                    // 50% slide around contours (behavior 2), 50% slow drip through (behavior 1)
-                    p.drip_behavior = if r * 100.0 < self.config.drip_through_percent { 1 } else { 2 };
-
-                    // Subtle, natural lateral splash on impact
-                    let impact_speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
-                    let center_x = if let Some(h) = hb {
-                        if h.world_center_x > 0.0 { h.world_center_x } else { h.world_x + h.world_width * 0.5 }
-                    } else {
-                        self.target_x
-                    };
-                    let splash_dir = if p.x < center_x { -1.0 } else { 1.0 };
-                    let splash_force = (self.rng.next_f32() * 0.30 + 0.15) * (impact_speed * 0.08).clamp(0.2, 1.0);
-                    p.vx = splash_dir * splash_force;
-                    p.vy *= 0.20;
-
-                    // Register impact event for anime splash burst
-                    let intensity = (impact_speed / 12.0).clamp(0.6, 2.0);
-                    if self.recent_impacts.len() < 32 {
-                        self.recent_impacts.push(FluidImpact {
-                            x: p.x,
-                            y: p.y,
-                            kind: 1, // Impact crown burst
-                            intensity,
-                        });
-                    }
-                }
-            }
-
-            if p.is_dripping {
-                let center_x = if let Some(h) = hb {
-                    if h.world_center_x > 0.0 { h.world_center_x } else { h.world_x + h.world_width * 0.5 }
-                } else {
-                    self.target_x
-                };
-
-                let side_dir = if p.x < center_x { -1.0 } else { 1.0 };
-
-                // Surface adhesion damping: keeps water hugging and dripping along target contours
-                p.vx *= 0.82;
-
-                if p.drip_behavior == 2 {
-                    // Flow running around the outer hitbox contours (hug perimeter, gentle slide)
-                    p.vy = (0.8 + p.wobble_speed * 0.5 + 0.3 * gravity_val) * visc;
-                    p.vx += side_dir * (0.40 * visc);
-                    p.x += p.vx;
-                    p.y += p.vy;
-                } else {
-                    // Surface trickle flowing down the front of the body
-                    p.vy = (0.5 + p.wobble_speed * 0.4 + 0.2 * gravity_val) * visc;
-                    p.vx += (p.wobble_speed - 0.5) * 0.15 * visc;
-                    p.x += p.vx;
-                    p.y += p.vy;
-                }
-
-                if !self.config.no_decay {
-                    // Controlled decay so drips trail down cleanly without hanging indefinitely
-                    p.life -= p.decay * 0.60;
-
-                    // Gradually shrink to simulate leaving water behind
-                    p.size *= 0.994;
-                }
-
-                // Check if still within contact of the solid target
-                let still_on = if let Some(h) = hb {
-                    if h.active && p.y >= h.world_y && p.y <= h.world_y + h.world_height {
-                        if let Some(m) = target_mask {
-                            m.is_solid_world(p.x, p.y)
-                                || m.is_solid_world(p.x - 4.0, p.y)
-                                || m.is_solid_world(p.x + 4.0, p.y)
-                        } else {
-                            p.x >= h.world_x - 5.0 && p.x <= h.world_x + h.world_width + 5.0
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !still_on {
-                    p.is_dripping = false;
-                    // Regain full downward falling velocity when detaching into free air
-                    p.vy = p.vy.max(7.0) + effective_gravity;
-                }
+        // What each drop met: the target (counted, a sound, a splash crown),
+        // a container's rim (it spills), a mask to rest on
+        let mut contacts = 0u32;
+        let mut crowns: Vec<FluidImpact> = Vec::new();
+        for (p, m) in self.particles.iter_mut().zip(&met) {
+            let on_film = film.as_ref().is_some_and(|f| (f.holds)(p.drip_behavior) && f.shape.distance(p.x, p.y) < 0.0);
+            p.touching = m.walls != 0 || on_film || m.floor;
+            let on_target = if contain {
+                m.walls != 0
             } else {
-                // Free air flight physics: accelerate under full gravity along exact ballistic arc.
-                p.vy += effective_gravity;
-                p.x += p.vx;
-                p.y += p.vy;
-
-                // "Fill a container" only reaches the settled/dripping decay
-                // gate above if a particle actually lands on the tracked
-                // target's *solid mask* — for a small or oddly-shaped
-                // recipient, particles that fall near but not exactly onto
-                // it never leave this free-air branch, so it decayed away
-                // (even faster than the settled rate) regardless of the
-                // checkbox. Gate this one too.
-                if !self.config.no_decay {
-                    p.life -= p.decay * 1.4;
+                on_film || target_shape.is_some_and(|s| p.drip_behavior == 2 && s.distance(p.x, p.y) < wall_gap + (radius * 0.3).max(1.5))
+            };
+            if on_target && !p.has_collided {
+                p.has_collided = true;
+                contacts += 1;
+                if !contain && crowns.len() < 32 {
+                    let speed = m.speed_before.max((p.vx * p.vx + p.vy * p.vy).sqrt());
+                    crowns.push(FluidImpact { x: p.x, y: p.y, kind: 1, intensity: (speed / 12.0).clamp(0.6, 2.0) });
+                }
+            }
+            // Where it rests
+            p.anchor = None;
+            if contain {
+                if let Some(jar) = &self.fields[0] {
+                    let inside = jar.enclosed_off_wall(p.x, p.y);
+                    if m.walls & 1 != 0 && !inside && p.drip_behavior != 3 {
+                        // Landed on its rim, outside it: it spills off
+                        p.drip_behavior = 3;
+                    }
+                    if inside && p.drip_behavior != 3 {
+                        let (lx, ly) = jar.to_local(p.x, p.y);
+                        p.anchor = Some((0, lx, ly));
+                    } else if m.walls & 2 != 0 {
+                        if let Some(body) = &self.fields[1] {
+                            let (lx, ly) = body.to_local(p.x, p.y);
+                            p.anchor = Some((1, lx, ly));
+                        }
+                    }
+                }
+            } else if m.walls != 0 || on_film {
+                if let Some(body) = &self.fields[0] {
+                    let (lx, ly) = body.to_local(p.x, p.y);
+                    p.anchor = Some((0, lx, ly));
+                }
+            }
+            if !self.config.no_decay {
+                // On something it fades slowly (leaving water behind), in the air faster
+                p.life -= p.decay * if p.touching { 0.6 } else { 1.4 } * frames;
+                if p.touching {
+                    p.size *= 0.994f32.powf(frames);
                 }
             }
         }
+        if contacts > 0 {
+            self.target_contacts += contacts;
+            self.play_contact_sound();
+        }
+        for c in crowns {
+            if self.recent_impacts.len() < 32 {
+                self.recent_impacts.push(c);
+            }
+        }
 
-        // Check for ground impact ripples & ground contact sound
+        // Ground ripples & ground contact sound
         if canvas_h > 100.0 {
             let mut ground_hit = false;
             for p in &self.particles {
                 if p.y >= canvas_h - 50.0 && p.vy > 3.0 {
                     ground_hit = true;
-                    if self.recent_impacts.len() < 48 {
-                        let r = self.rng.next_f32();
-                        if r < 0.20 {
-                            self.recent_impacts.push(FluidImpact {
-                                x: p.x,
-                                y: canvas_h - 15.0,
-                                kind: 2, // Settling ripple
-                                intensity: (p.size / self.config.h.max(1.0)).clamp(0.5, 1.5),
-                            });
-                        }
+                    if self.recent_impacts.len() < 48 && self.rng.next_f32() < 0.20 {
+                        self.recent_impacts.push(FluidImpact {
+                            x: p.x,
+                            y: canvas_h - 15.0,
+                            kind: 2,
+                            intensity: (p.size / self.config.h.max(1.0)).clamp(0.5, 1.5),
+                        });
                     }
                 }
             }
             if ground_hit {
                 self.ground_contacts += 1;
                 if self.config.contact_sound_on_ground {
-                    if let Some(ref snd) = self.config.contact_sound {
-                        if !snd.is_empty()
-                            && (!self.config.contact_sound_first_only || !self.has_played_contact_sound)
-                            && self.contact_sound_timer <= 0.0
-                        {
-                            crate::play_sound_str(snd);
-                            self.has_played_contact_sound = true;
-                            self.contact_sound_timer = self.config.contact_sound_cooldown_ms.max(20.0);
-                        }
-                    }
+                    self.play_contact_sound();
                 }
             }
         }
 
-        // 3. Boundary clean
+        // Gone: faded, shrunk away, or falling off the canvas. Water held on
+        // a mask (the avatar, in a jar) stays wherever it is, on the canvas
+        // or past its edge (an avatar or a jar running off the screen)
         self.particles.retain(|p| {
-            p.life > 0.0 && p.size >= 1.0 && p.x > -150.0 && p.x < canvas_w + 150.0 && p.y < canvas_h + 150.0
+            let held = p.anchor.is_some() || p.touching;
+            let (margin, far) = if held { (2000.0, 2000.0) } else { (150.0, 150.0) };
+            p.life > 0.0 && p.size >= 1.0 && p.x > -margin && p.x < canvas_w + margin && p.y < canvas_h + far
         });
 
         if self.elapsed_ms >= self.config.duration_ms && self.particles.is_empty() {
@@ -1269,10 +1333,13 @@ impl SphEngine {
     // Export: [x, y, size, r, g, b, a, vx, vy, visual_settings_idx, engine_id] (11 f32/particle)
     // -----------------------------------------------------------------------
     pub fn fill_render_buf(&self, buf: &mut Vec<f32>) {
+        // One size for all (the surface is the water's, not each drop's: a
+        // drop of its own size would show as a bead); fading is its alpha
+        let size = self.config.h * 0.9 / (self.split as f32).sqrt() * SURFACE_REACH;
         for p in &self.particles {
             buf.push(p.x);
             buf.push(p.y);
-            buf.push(p.size * p.life.sqrt().max(0.0));
+            buf.push(size);
             buf.push(self.config.color[0]);
             buf.push(self.config.color[1]);
             buf.push(self.config.color[2]);
@@ -1316,6 +1383,333 @@ mod tests {
         assert!(eng.particle_count() > 0, "Should have emitted particles");
     }
 
+    /// Water covering an avatar that runs off the bottom of the screen: it's
+    /// still running down it after the pour ends, and the invisible floor at
+    /// the screen's edge still holds it (none goes off the screen)
+    #[test]
+    fn water_on_an_avatar_off_the_screen_stays_after_the_pour() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        // The body from y 700 to 1300: 220 px past a 1080 px canvas
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Low Body", "milk_jar/jar_front.png", 660.0, 700.0, 600.0, 600.0, None));
+        let m: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "fluidPreset": "water", "fluidCount": 60, "fluidRadius": 18.0, "fluidViscosity": 0.5,
+            "fluidGravity": 0.8, "fluidDuration": 1500, "fluidWidth": 40.0, "coneSpread": 30.0,
+            "streamSpeed": 1.0, "dripThroughPercent": 100.0, "waterMetaballSize": 9.5
+        })).unwrap();
+        let config = SphConfig::from_json_map(&m);
+        let state = crate::state::get_state();
+        let (tx, ty) = { let hb = state.hitboxes.read(); let h = hb.get("Test Low Body").unwrap(); (h.world_center_x, h.world_center_y) };
+        let mut eng = SphEngine::new(11, 960.0, -50.0, tx, ty, "Test Low Body".into(), config, 11);
+        let (mut most_on_body, mut lowest) = (0usize, 0f32);
+        for frame in 0..360 {
+            {
+                let hb = state.hitboxes.read();
+                let masks = state.masks.read();
+                eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+            }
+            for p in &eng.particles {
+                lowest = lowest.max(p.y);
+            }
+            if eng.elapsed_ms > 1500.0 {
+                most_on_body = most_on_body.max(eng.particles.iter().filter(|p| p.touching).count());
+            }
+            let _ = frame;
+        }
+        crate::redeem_api::remove_mask("Test Low Body");
+        eprintln!("after the pour: up to {most_on_body} drops on the body or the floor; lowest drop y {lowest}");
+        assert!(most_on_body > 50, "water stays on the body after the pour: {most_on_body}");
+        assert!(lowest <= 1080.0, "none went off the bottom of the screen: lowest y {lowest}");
+    }
+
+    /// A jar running off the bottom of the screen: the milk in it stays, held
+    /// by the invisible floor at the screen's edge
+    #[test]
+    fn milk_in_a_jar_past_the_screen_edge_stays() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        // The jar's floor ~350 px below a 1080 px canvas
+        let (jx, jy, js) = (615.0_f32, 740.0_f32, 695.0_f32);
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Low Jar", "milk_jar/jar_mask.png", jx, jy, js, js, None));
+        let mut m = HashMap::new();
+        for (k, v) in [
+            ("stream_mode", serde_json::json!("top")),
+            ("count", serde_json::json!(130)),
+            ("fluidRadius", serde_json::json!(14.0)),
+            ("fluidDuration", serde_json::json!(4000)),
+            ("fluidWidth", serde_json::json!(40.0)),
+            ("waterMetaballSize", serde_json::json!(9.5 * 695.0 / 800.0)),
+            ("no_decay", serde_json::json!(true)),
+            ("contain", serde_json::json!(true)),
+        ] {
+            m.insert(k.to_string(), v);
+        }
+        let config = SphConfig::from_json_map(&m);
+        let state = crate::state::get_state();
+        let (tx, ty) = {
+            let hb = state.hitboxes.read();
+            let h = hb.get("Test Low Jar").unwrap();
+            (h.world_center_x, h.world_center_y)
+        };
+        let mut eng = SphEngine::new(9, tx, 0.0, tx, ty, "Test Low Jar".into(), config, 9);
+        for _ in 0..(8000 / 16) {
+            let hb = state.hitboxes.read();
+            let masks = state.masks.read();
+            eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+        }
+        let on_screen = eng.particles.iter().filter(|p| p.y <= 1080.0).count();
+        let in_jar = eng.particles.iter().filter(|p| p.x > jx + js * 0.1 && p.x < jx + js * 0.9 && p.y > jy).count();
+        crate::redeem_api::remove_mask("Test Low Jar");
+        eprintln!("{} drops, {} in the jar, {} on the screen", eng.particles.len(), in_jar, on_screen);
+        assert!(eng.particles.len() > 500, "the milk stays (held on the screen's floor): {}", eng.particles.len());
+        assert!(on_screen == eng.particles.len(), "none fell off the screen: {} of {}", on_screen, eng.particles.len());
+        assert!(in_jar * 10 >= eng.particles.len() * 7, "most of the milk is in the jar: {in_jar} of {}", eng.particles.len());
+    }
+
+    /// The milk jar redeem: milk poured from the top into a jar mask made
+    /// from its picture (redeem_api::set_mask, no OBS source) stays in the
+    /// jar, as live: x 615, y 218, 695 px on a 1920 x 1080 canvas.
+    #[test]
+    fn milk_poured_into_a_picture_mask_stays_in_the_jar() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        let (jx, jy, js) = (615.0_f32, 218.0_f32, 695.0_f32);
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Milk Jar", "milk_jar/jar_mask.png", jx, jy, js, js, None));
+        let mut m = HashMap::new();
+        for (k, v) in [
+            ("stream_mode", serde_json::json!("top")),
+            // As the jar redeem pours it at its defaults: 2% drops (14 px), 60% full
+            ("count", serde_json::json!(130)),
+            ("radius", serde_json::json!(6.4)),
+            ("duration", serde_json::json!(5.0)),
+            ("no_decay", serde_json::json!(true)),
+            ("contain", serde_json::json!(true)),
+            ("spread", serde_json::json!(120.0)),
+            ("viscosity", serde_json::json!(0.9)),
+            ("drip_through_percent", serde_json::json!(0.0)),
+        ] {
+            m.insert(k.to_string(), v);
+        }
+        let config = SphConfig::from_json_map(&m);
+        let state = crate::state::get_state();
+        let (tx, ty) = {
+            let hb = state.hitboxes.read();
+            let h = hb.get("Test Milk Jar").expect("the mask's hitbox");
+            eprintln!("hitbox {:?}", (h.world_x, h.world_y, h.world_width, h.world_height, h.world_center_x, h.world_center_y, h.active));
+            (h.world_center_x, h.world_center_y)
+        };
+        let mut eng = SphEngine::new(7, tx, 0.0, tx, ty, "Test Milk Jar".into(), config, 7);
+        for _ in 0..(8000 / 16) {
+            let hb = state.hitboxes.read();
+            let masks = state.masks.read();
+            eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+        }
+        let n = eng.particles.len();
+        let inside = eng.particles.iter().filter(|p| p.x > jx + js * 0.15 && p.x < jx + js * 0.85 && p.y > jy + js * 0.3 && p.y < jy + js * 0.98).count();
+        let below = eng.particles.iter().filter(|p| p.y > jy + js).count();
+        eprintln!("{} particles: {} in the jar, {} fell below it; first: {:?}", n, inside, below, eng.particles.first().map(|p| (p.x, p.y)));
+        {
+            let ys: Vec<i32> = eng.particles.iter().map(|p| p.y as i32).collect();
+            let xs: Vec<i32> = eng.particles.iter().map(|p| p.x as i32).collect();
+            eprintln!("radius {} (size {}), y {}..{}, x {}..{}", eng.particles[0].size * eng.config.water_visual.metaball_size * 0.25, eng.particles[0].size, ys.iter().min().unwrap(), ys.iter().max().unwrap(), xs.iter().min().unwrap(), xs.iter().max().unwrap());
+        }
+        assert!(n > 20, "milk was poured");
+        assert!(inside * 10 >= n * 7, "most of the milk is in the jar: {} of {}", inside, n);
+        // A liquid: its surface level, not a heap (the top on the left and on the
+        // right of the jar's middle within two drops of each other)
+        {
+            let mid = jx + js * 0.5;
+            let r = eng.drop_radius();
+            let top = |left: bool| eng.particles.iter().filter(|p| (p.x < mid - js * 0.1) == left && (p.x > mid + js * 0.1) != left).map(|p| p.y).fold(f32::MAX, f32::min);
+            let (tl, tr, tm) = (top(true), top(false), eng.particles.iter().filter(|p| (p.x - mid).abs() < js * 0.1).map(|p| p.y).fold(f32::MAX, f32::min));
+            eprintln!("surface: left {} middle {} right {} (drop radius {})", tl, tm, tr, r);
+            assert!((tl - tm).abs() < r * 4.0 && (tr - tm).abs() < r * 4.0, "a heap, not a level: left {} middle {} right {}", tl, tm, tr);
+        }
+        // No drop's edge (its radius in the liquid) is in the jar's walls or
+        // floor (not only its middle)
+        {
+            let masks = state.masks.read();
+            let m = masks.get("Test Milk Jar").unwrap();
+            for p in &eng.particles {
+                let r = eng.drop_radius() * 0.9;
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.707, 0.707), (-0.707, 0.707)] {
+                    assert!(!m.is_solid_world(p.x + dx * r, p.y + dy * r), "a drop (radius {}) at {:?} is in the wall", r, (p.x, p.y));
+                }
+            }
+        }
+
+        // The jar moves 300 px right: the milk with it
+        let before: Vec<(f32, f32)> = eng.particles.iter().map(|p| (p.x, p.y)).collect();
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Milk Jar", "milk_jar/jar_mask.png", jx + 300.0, jy, js, js, None));
+        {
+            let hb = state.hitboxes.read();
+            let masks = state.masks.read();
+            eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+        }
+        for (p, (bx, by)) in eng.particles.iter().zip(&before) {
+            // (Milk spilled outside it, resting on the screen's floor, stays)
+            if *by > 1080.0 - 3.0 * eng.drop_radius() && !(jx + js * 0.15..jx + js * 0.85).contains(bx) {
+                continue;
+            }
+            // With the jar (a liquid keeps flowing a little: within a few px)
+            assert!((p.x - bx - 300.0).abs() < 8.0 && (p.y - by).abs() < 8.0, "a drop stayed behind: {:?} from {:?}", (p.x, p.y), (bx, by));
+        }
+
+        // The jar gone: the milk falls out of the picture
+        crate::redeem_api::remove_mask("Test Milk Jar");
+        for _ in 0..200 {
+            let hb = state.hitboxes.read();
+            let masks = state.masks.read();
+            eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+        }
+        assert!(eng.particles.is_empty(), "{} drops left floating", eng.particles.len());
+    }
+
+    /// In the jar with an avatar: the share set to pass over the model lands
+    /// on its front, covers it and runs down it to the jar's floor; the
+    /// others land on it and flow round it; the jar's walls hold them all. (The jar's front picture stands in for a model
+    /// filling the jar's body.)
+    #[test]
+    fn a_share_of_the_milk_passes_over_the_model_never_the_jar() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        let (jx, jy, js) = (615.0_f32, 218.0_f32, 695.0_f32);
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Jar 2", "milk_jar/jar_mask.png", jx, jy, js, js, None));
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Model", "milk_jar/jar_front.png", jx, jy + js * 0.45, js, js * 0.5, None));
+        let state = crate::state::get_state();
+        let pour = |over: f64| {
+            let mut m = HashMap::new();
+            for (k, v) in [
+                ("stream_mode", serde_json::json!("top")),
+                ("count", serde_json::json!(60)),
+                ("radius", serde_json::json!(4.0)),
+                ("duration", serde_json::json!(2.0)),
+                ("no_decay", serde_json::json!(true)),
+                ("contain", serde_json::json!(true)),
+                ("spread", serde_json::json!(120.0)),
+                ("also_hit", serde_json::json!("Test Model")),
+                ("drip_through_percent", serde_json::json!(over)),
+            ] {
+                m.insert(k.to_string(), v);
+            }
+            let (tx, ty) = { let hb = state.hitboxes.read(); let h = hb.get("Test Jar 2").unwrap(); (h.world_center_x, h.world_center_y) };
+            let mut eng = SphEngine::new(9, tx, 0.0, tx, ty, "Test Jar 2".into(), SphConfig::from_json_map(&m), 9);
+            // The most drops covering the model's front at once
+            let mut covered = 0usize;
+            for _ in 0..(6000 / 16) {
+                let hb = state.hitboxes.read();
+                let masks = state.masks.read();
+                eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+                let model = masks.get("Test Model").unwrap();
+                covered = covered.max(eng.particles.iter().filter(|p| p.drip_behavior == 1 && p.touching && model.is_solid_world(p.x, p.y)).count());
+            }
+            let n = eng.particles.len();
+            let on_floor = eng.particles.iter().filter(|p| p.y > jy + js * 0.8).count();
+            let in_jar = eng.particles.iter().filter(|p| p.x > jx && p.x < jx + js && p.y < jy + js).count();
+            (n, on_floor, in_jar, covered)
+        };
+        let (n0, floor0, jar0, _) = pour(0.0);
+        let (n1, floor1, jar1, covered1) = pour(100.0);
+        eprintln!("at 100%: up to {covered1} of {n1} drops covering the model at once");
+        assert!(covered1 * 4 >= n1, "at 100% the milk lands on the model's front and covers it: up to {covered1} of {n1}");
+        crate::redeem_api::remove_mask("Test Jar 2");
+        crate::redeem_api::remove_mask("Test Model");
+        assert!(n0 > 20 && n1 > 20);
+        assert_eq!((jar0, jar1), (n0, n1), "the jar holds every drop");
+        assert_eq!(floor0, 0, "none passes over the model at 0%");
+        assert!(floor1 * 10 >= n1 * 8, "at 100% they pass over it to the floor: {} of {}", floor1, n1);
+    }
+
+    /// The live jar (1462 px, past the screen's top and bottom) with an avatar
+    /// in it, every drop passing over the avatar: the jar fills from the
+    /// screen's floor up (it used to lie squashed along the bottom edge)
+    #[test]
+    fn a_low_jar_fills_with_every_drop_over_the_model() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        let (jx, jy, js) = (248.0_f32, -256.0_f32, 1462.0_f32);
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Low Jar 3", "milk_jar/jar_mask.png", jx, jy, js, js, None));
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Low Model", "milk_jar/jar_front.png", jx + js * 0.25, jy + js * 0.3, js * 0.5, js * 0.6, None));
+        let state = crate::state::get_state();
+        let mut m = HashMap::new();
+        for (k, v) in [
+            ("stream_mode", serde_json::json!("top")),
+            ("fluidCount", serde_json::json!(1200)),
+            ("fluidRadius", serde_json::json!(4.0)),
+            ("fluidViscosity", serde_json::json!(0.5)),
+            ("fluidGravity", serde_json::json!(0.8)),
+            ("fluidDuration", serde_json::json!(5000)),
+            ("fluidWidth", serde_json::json!(20.0)),
+            ("coneSpread", serde_json::json!(10.0)),
+            ("enableMetaball", serde_json::json!(true)),
+            ("waterMetaballSize", serde_json::json!(15.0 * 1462.0 / 800.0)),
+            ("edge", serde_json::json!(0.6)),
+            ("no_decay", serde_json::json!(true)),
+            ("contain", serde_json::json!(true)),
+            ("also_hit", serde_json::json!("Test Low Model")),
+            ("drip_through_percent", serde_json::json!(100.0)),
+        ] {
+            m.insert(k.to_string(), v);
+        }
+        let (tx, ty) = { let hb = state.hitboxes.read(); let h = hb.get("Test Low Jar 3").unwrap(); (h.world_center_x, h.world_center_y) };
+        let mut eng = SphEngine::new(9, tx, 0.0, tx, ty, "Test Low Jar 3".into(), SphConfig::from_json_map(&m), 9);
+        let mut most = 0usize;
+        for _ in 0..(9000 / 16) {
+            let hb = state.hitboxes.read();
+            let masks = state.masks.read();
+            eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+            most = most.max(eng.particles.len());
+        }
+        let n = eng.particles.len();
+        let on_screen = eng.particles.iter().filter(|p| p.y <= 1081.0).count();
+        let in_jar = eng.particles.iter().filter(|p| p.x > jx + js * 0.1 && p.x < jx + js * 0.9 && p.y > jy).count();
+        crate::redeem_api::remove_mask("Test Low Jar 3");
+        crate::redeem_api::remove_mask("Test Low Model");
+        let top = eng.particles.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+        let low = eng.particles.iter().filter(|p| p.y > 1040.0).count();
+        eprintln!("{n} drops (most {most}), {in_jar} in the jar, {on_screen} on the screen; top y {top:.0}, {low} in the bottom 40 px");
+        assert!(n * 10 >= most * 9, "the milk stays: {n} of {most}");
+        assert_eq!(on_screen, n, "none fell off the screen");
+        assert!(in_jar * 10 >= n * 7, "most of it is in the jar: {in_jar} of {n}");
+        // Filled up, not squashed flat along the screen's bottom (the drops
+        // over the avatar are water like the rest, pressure and all)
+        assert!(low * 10 < n, "the jar fills, not a flat layer on the floor: {low} of {n} in the bottom 40 px");
+        assert!(top < 600.0, "the milk rises in the jar: its top at y {top}");
+    }
+
+    /// The gap to the mask's edge and the drops' spacing are two settings:
+    /// each changes its own distance, not the other's
+    #[test]
+    fn the_wall_gap_and_the_drop_spacing_are_apart() {
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        assert!(crate::redeem_api::set_mask(Some(&script), "Test Gap Jar", "milk_jar/jar_mask.png", 615.0, 218.0, 695.0, 695.0, None));
+        let state = crate::state::get_state();
+        // (the drop radius, the nearest drops' distance to the jar's walls, drops out of the jar)
+        let pour = |edge: f64, gap: f64| {
+            let m: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+                "stream_mode": "top", "fluidCount": 600, "fluidRadius": 4.0, "fluidDuration": 3000, "fluidWidth": 20.0,
+                "waterMetaballSize": 13.0, "no_decay": true, "contain": true, "edge": edge, "waterWallGap": gap
+            })).unwrap();
+            let (tx, ty) = { let hb = state.hitboxes.read(); let h = hb.get("Test Gap Jar").unwrap(); (h.world_center_x, h.world_center_y) };
+            let mut eng = SphEngine::new(9, tx, 0.0, tx, ty, "Test Gap Jar".into(), SphConfig::from_json_map(&m), 9);
+            for _ in 0..(6000 / 16) {
+                let hb = state.hitboxes.read();
+                let masks = state.masks.read();
+                eng.step(16.0, 1920.0, 1080.0, &hb, &dummy_slots(), &masks);
+            }
+            let jar = eng.fields[0].as_ref().unwrap();
+            let mut d: Vec<f32> = eng.particles.iter().map(|p| jar.distance(p.x, p.y)).collect();
+            d.sort_by(f32::total_cmp);
+            let out = eng.particles.iter().filter(|p| p.drip_behavior == 3 || !jar.enclosed_off_wall(p.x, p.y)).count();
+            eprintln!("edge {edge} gap {gap}: {} drops, radius {:.2}, gap {:.2}, nearest {:.2}, {out} out", d.len(), eng.drop_radius(), eng.wall_gap(), d[d.len() / 50]);
+            (eng.drop_radius(), d[d.len() / 50], out)
+        };
+        let (r0, near0, out0) = pour(0.6, 0.6);
+        let (r1, near1, out1) = pour(0.6, 0.0);
+        let (r2, near2, out2) = pour(0.6, 1.5);
+        let (r3, near3, out3) = pour(0.35, 0.6);
+        crate::redeem_api::remove_mask("Test Gap Jar");
+        assert!(r0 == r1 && r0 == r2, "the gap leaves the spacing alone");
+        assert!(near1 < near0 - 2.0 && near2 > near0 + 4.0, "the gap moves the milk off the walls: {near1} {near0} {near2}");
+        assert!(r3 < r0 * 0.7 && (near3 - near0).abs() < 1.0, "the spacing leaves the gap alone: {near3} {near0}");
+        assert_eq!((out0, out1, out2, out3), (0, 0, 0, 0), "none through the jar");
+    }
+
     #[test]
     fn test_sph_particles_move() {
         let config = SphConfig::default();
@@ -1357,35 +1751,9 @@ mod tests {
         let mut config = SphConfig::default();
         config.pressure_k = 300.0;
         let mut eng = SphEngine::new(5, 100.0, 100.0, 500.0, 500.0, "avatar".into(), config, 1);
-        // Spawn two collided particles very close together at identical velocities
-        eng.particles.push(SphParticle {
-            x: 200.0,
-            y: 200.0,
-            vx: 0.0,
-            vy: 0.0,
-            size: 20.0,
-            is_foam: false,
-            is_dripping: true,
-            has_collided: true,
-            drip_behavior: 1,
-            wobble_speed: 0.5,
-            decay: 0.001,
-            life: 1.0,
-        });
-        eng.particles.push(SphParticle {
-            x: 204.0,
-            y: 200.0,
-            vx: 0.0,
-            vy: 0.0,
-            size: 20.0,
-            is_foam: false,
-            is_dripping: true,
-            has_collided: true,
-            drip_behavior: 1,
-            wobble_speed: 0.5,
-            decay: 0.001,
-            life: 1.0,
-        });
+        // Two drops very close together, at rest
+        eng.particles.push(SphParticle::new(200.0, 200.0, 0.0, 0.0, 20.0));
+        eng.particles.push(SphParticle::new(204.0, 200.0, 0.0, 0.0, 20.0));
 
         let dist_initial = (eng.particles[0].x - eng.particles[1].x).abs();
         eng.step(16.0, 1920.0, 1080.0, &dummy_hitboxes(), &dummy_slots(), &dummy_masks());
@@ -1506,11 +1874,10 @@ mod tests {
             ..Hitbox::default()
         });
 
-        eng1.particles.push(SphParticle {
-            x: 500.0, y: 500.0, vx: 0.0, vy: 5.0,
-            size: 10.0, is_foam: false, is_dripping: false, has_collided: false,
-            drip_behavior: 1, wobble_speed: 0.5, decay: 0.01, life: 1.0,
-        });
+        // A drop on the target's front (the Drip-Through share)
+        let mut p = SphParticle::new(500.0, 500.0, 0.0, 5.0, 10.0);
+        p.drip_behavior = 1;
+        eng1.particles.push(p);
 
         // Step 1 frame (16ms)
         eng1.step(16.0, 1920.0, 1080.0, &hb_map, &dummy_slots(), &dummy_masks());
@@ -1522,5 +1889,308 @@ mod tests {
         assert_eq!(eng2.target_contacts, 0);
         assert!(!eng2.has_played_contact_sound);
         assert_eq!(eng2.contact_sound_timer, 0.0);
+    }
+}
+
+/// The water as OBS draws it (filters/metaball.effect, its field from
+/// obs_source's render_fluid_field), on the CPU: to look at in tests
+#[cfg(test)]
+pub(crate) mod surface_preview {
+    use super::*;
+
+    /// The engine's water over `behind` (world x, y to colour 0-1), the
+    /// canvas rectangle (ox, oy, w, h)
+    pub fn render(eng: &SphEngine, behind: &dyn Fn(f32, f32) -> [f32; 3], (ox, oy, w, h): (f32, f32, usize, usize)) -> image::RgbImage {
+        let v = &eng.config.water_visual;
+        let threshold = 0.45f32;
+        let full = rest_fullness(eng.config.contain_edge / SURFACE_REACH).max(0.6);
+        let reach = eng.config.h * 0.9 / (eng.split as f32).sqrt() * SURFACE_REACH * v.metaball_size * 0.5;
+        // The field: each drop's (1 - d²)³, by its weight (its life)
+        let mut field = vec![0f32; w * h];
+        for p in &eng.particles {
+            let weight = p.life.clamp(0.0, 1.0);
+            if weight * eng.config.color_a <= 0.02 {
+                continue;
+            }
+            let (cx, cy) = (p.x - ox, p.y - oy);
+            let (x0, x1) = ((cx - reach).floor().max(0.0) as usize, ((cx + reach).ceil().max(0.0) as usize).min(w));
+            let (y0, y1) = ((cy - reach).floor().max(0.0) as usize, ((cy + reach).ceil().max(0.0) as usize).min(h));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (dx, dy) = ((x as f32 + 0.5 - cx) / reach, (y as f32 + 0.5 - cy) / reach);
+                    let q = 1.0 - (dx * dx + dy * dy);
+                    if q > 0.0 {
+                        field[y * w + x] += q * q * q * weight;
+                    }
+                }
+            }
+        }
+        let at = |x: f32, y: f32| -> f32 {
+            let x = (x - 0.5).clamp(0.0, w as f32 - 1.001);
+            let y = (y - 0.5).clamp(0.0, h as f32 - 1.001);
+            let (i, j) = (x as usize, y as usize);
+            let (fx, fy) = (x - i as f32, y - j as f32);
+            let k = j * w + i;
+            field[k] * (1.0 - fx) * (1.0 - fy) + field[k + 1] * fx * (1.0 - fy) + field[k + w] * (1.0 - fx) * fy + field[k + w + 1] * fx * fy
+        };
+        let tint = eng.config.color;
+        let backdrop = v.refraction_enabled || v.texture_path.is_some();
+        let refract = if v.refraction_strength > 0.0 { v.refraction_strength } else { 350.0 };
+        let norm = |a: [f32; 3]| {
+            let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            [a[0] / l, a[1] / l, a[2] / l]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let light = norm([-0.4, -0.6, 0.65]);
+        let half = norm([light[0], light[1], light[2] + 1.0]);
+        let mut img = image::RgbImage::new(w as u32, h as u32);
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let bg = behind(sx + ox, sy + oy);
+                let mut out = bg;
+                let f = at(sx, sy);
+                let st = 1.5;
+                let g = [(at(sx + st, sy) - at(sx - st, sy)) / (2.0 * st), (at(sx, sy + st) - at(sx, sy - st)) / (2.0 * st)];
+                let inside = (f - threshold) / (g[0] * g[0] + g[1] * g[1]).sqrt().max(1e-5);
+                let cover = (inside + 0.5).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let span = (full - threshold).max(0.2);
+                    let thick = ((f - threshold) / span).clamp(0.0, 1.0);
+                    let height = thick.sqrt();
+                    let k = 0.5 / height.max(0.2) * 26.0 / span;
+                    let n = norm([-g[0] * k, -g[1] * k, 1.0]);
+                    let ndotl = dot(n, light).clamp(0.0, 1.0);
+                    let ndoth = dot(n, half).clamp(0.0, 1.0);
+                    let spec = ndoth.powf(80.0) * 0.9 + ndoth.powf(12.0) * 0.12;
+                    let fres = (1.0 - n[2].clamp(0.0, 1.0)).powi(3);
+                    let (rgb, alpha) = if v.opaque {
+                        let lit: Vec<f32> = (0..3)
+                            .map(|i| match v.shadow {
+                                Some(sh) => sh[i] + (tint[i] - sh[i]) * ndotl,
+                                None => tint[i] * (0.62 + 0.38 * ndotl),
+                            })
+                            .collect();
+                        ([0, 1, 2].map(|i| lit[i] + spec * 0.45 + fres * 0.08), cover)
+                    } else if backdrop {
+                        let bend = refract * 0.035 * (0.35 + 0.65 * height);
+                        let seen = behind(sx + ox - n[0] * bend, sy + oy - n[1] * bend);
+                        let absorb = if v.refraction_enabled { eng.config.color_a.clamp(0.0, 0.85) } else { 0.0 } * (0.3 + 0.7 * height);
+                        ([0, 1, 2].map(|i| {
+                            let through = seen[i] * (1.0 + (tint[i] - 1.0) * absorb);
+                            let sky = tint[i] + (1.0 - tint[i]) * 0.6;
+                            through + (sky - through) * fres * 0.55 + spec
+                        }), cover)
+                    } else {
+                        ([0, 1, 2].map(|i| {
+                            let deep = tint[i] * 0.72;
+                            let thin = tint[i] + (1.0 - tint[i]) * 0.25;
+                            (thin + (deep - thin) * height) * (0.75 + 0.25 * ndotl) + spec + fres * 0.3
+                        }), cover * eng.config.color_a * (0.6 + 0.4 * height))
+                    };
+                    out = [0, 1, 2].map(|i| bg[i] + (rgb[i].clamp(0.0, 1.0) - bg[i]) * alpha);
+                }
+                img.put_pixel(x as u32, y as u32, image::Rgb(out.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)));
+            }
+        }
+        img
+    }
+}
+
+#[cfg(test)]
+mod milk_look {
+    use super::*;
+
+    /// Not a test: renders the milk as the metaball shader would (its field,
+    /// threshold and shading) to MILK_LOOK_DIR, to look at
+    #[test]
+    #[ignore]
+    fn render_the_milk() {
+        let dir = std::env::var("MILK_LOOK_DIR").unwrap();
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        let (jx, jy, js) = (615.0_f32, 218.0_f32, 695.0_f32);
+        assert!(crate::redeem_api::set_mask(Some(&script), "Look Milk Jar", "milk_jar/jar_mask.png", jx, jy, js, js, None));
+        let mut m: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "stream_mode": "top", "fluidPreset": "water", "fluidCount": 121, "fluidRadius": 18.0,
+            "fluidViscosity": 0.5, "fluidGravity": 0.8, "fluidDuration": 5000, "fluidWidth": 40.0,
+            "coneSpread": 30.0, "streamSpeed": 1.0, "waterMetaballSize": 9.5 * js / 800.0,
+            "no_decay": true, "contain": true, "edge": 0.45, "dripThroughPercent": 50.0,
+            "waterOpaque": true, "colorR": 244, "colorG": 241, "colorB": 234,
+            "shadowR": 232, "shadowG": 214, "shadowB": 170
+        })).unwrap();
+        if let Ok(extra) = std::env::var("MILK_LOOK_WITH") {
+            let extra: HashMap<String, serde_json::Value> = serde_json::from_str(&extra).unwrap();
+            m.extend(extra);
+        }
+        let tag = std::env::var("MILK_LOOK_TAG").unwrap_or_default();
+        let config = SphConfig::from_json_map(&m);
+        let state = crate::state::get_state();
+        let (tx, ty) = {
+            let hb = state.hitboxes.read();
+            let h = hb.get("Look Milk Jar").unwrap();
+            (h.world_center_x, h.world_center_y)
+        };
+        let mut eng = SphEngine::new(7, tx, 0.0, tx, ty, "Look Milk Jar".into(), config, 7);
+        let mb = eng.config.water_visual.metaball_size;
+        for frame in 0..(9000 / 16) {
+            {
+                let hb = state.hitboxes.read();
+                let masks = state.masks.read();
+                eng.step(16.0, 1920.0, 1080.0, &hb, &HashMap::new(), &masks);
+            }
+            if frame == 120 || frame == 250 || frame == 560 {
+                let (w, h) = (900usize, 900usize);
+                let (ox, oy) = (jx - 100.0, jy - 100.0);
+                let masks = state.masks.read();
+                let jar = masks.get("Look Milk Jar").unwrap();
+                let behind = |x: f32, y: f32| if jar.is_solid_world(x, y) { [0.24, 0.24, 0.27] } else { [0.08, 0.08, 0.1] };
+                let img = surface_preview::render(&eng, &behind, (ox, oy, w, h));
+                img.save(format!("{dir}/milk{tag}_{frame}.png")).unwrap();
+                eprintln!("frame {frame}: {} drops, size {:.2}, drawn radius {:.1}, metaball {:.2}", eng.particles.len(), eng.particles.first().map_or(0.0, |p| p.size), eng.particles.first().map_or(0.0, |p| p.size * mb * 0.5), mb);
+            }
+        }
+        crate::redeem_api::remove_mask("Look Milk Jar");
+    }
+}
+
+#[cfg(test)]
+mod water_look {
+    use super::*;
+
+    /// Draws the water as the metaball shader would (its field, threshold
+    /// and shading) over a mask, to `path`
+    fn draw(eng: &SphEngine, wall: &crate::tracker::CollisionMask, rect: (f32, f32, usize, usize), path: &str) {
+        // A backdrop with something to see through the water: a checker
+        let behind = |x: f32, y: f32| {
+            if wall.is_solid_world(x, y) {
+                [0.27, 0.24, 0.31]
+            } else if ((x / 40.0).floor() as i32 + (y / 40.0).floor() as i32) % 2 == 0 {
+                [0.08, 0.08, 0.1]
+            } else {
+                [0.13, 0.13, 0.16]
+            }
+        };
+        let img = super::surface_preview::render(eng, &behind, rect);
+        img.save(path).unwrap();
+    }
+
+    /// Not a test: hydrate (the water redeem's own settings) poured on a
+    /// body (the jar's silhouette standing in for an avatar), frames to
+    /// WATER_LOOK_DIR
+    #[test]
+    #[ignore]
+    fn render_the_water() {
+        let dir = std::env::var("WATER_LOOK_DIR").unwrap();
+        let script = crate::paths::scripts_dir().join("milk_jar.rhai");
+        assert!(crate::redeem_api::set_mask(Some(&script), "Look Body", "milk_jar/jar_front.png", 660.0, 380.0, 600.0, 600.0, None));
+        let mut m: HashMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "fluidPreset": "water", "fluidCount": 121, "fluidRadius": 18.0, "fluidViscosity": 0.5,
+            "fluidGravity": 0.8, "fluidDuration": 5000, "fluidWidth": 40.0, "coneSpread": 30.0,
+            "streamSpeed": 1.0, "dripThroughPercent": 50.0, "waterMetaballSize": 9.5,
+            "colorR": 38, "colorG": 155, "colorB": 230, "colorA": 0.95
+        })).unwrap();
+        if let Ok(extra) = std::env::var("WATER_LOOK_WITH") {
+            let extra: HashMap<String, serde_json::Value> = serde_json::from_str(&extra).unwrap();
+            m.extend(extra);
+        }
+        let tag = std::env::var("WATER_LOOK_TAG").unwrap_or_default();
+        let config = SphConfig::from_json_map(&m);
+        let state = crate::state::get_state();
+        let (tx, ty) = { let hb = state.hitboxes.read(); let h = hb.get("Look Body").unwrap(); (h.world_center_x, h.world_center_y) };
+        let mut eng = SphEngine::new(8, 960.0, -50.0, tx, ty, "Look Body".into(), config, 8);
+        let frames: Vec<usize> = std::env::var("WATER_LOOK_FRAMES").map(|v| v.split(',').map(|f| f.parse().unwrap()).collect()).unwrap_or(vec![60, 150, 300, 420]);
+        let (mut busiest, mut total) = (0f64, 0f64);
+        for frame in 0..=*frames.iter().max().unwrap() {
+            {
+                let hb = state.hitboxes.read();
+                let masks = state.masks.read();
+                let t = std::time::Instant::now();
+                eng.step(16.0, 1920.0, 1080.0, &hb, &HashMap::new(), &masks);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                busiest = busiest.max(ms);
+                total += ms;
+                if frame % 30 == 0 {
+                    eprintln!("step ms: average {:.2}, busiest {:.2}", total / (frame + 1) as f64, busiest);
+                }
+            }
+            if frames.contains(&frame) {
+                let masks = state.masks.read();
+                draw(&eng, masks.get("Look Body").unwrap(), (360.0, 0.0, 1200, 1080), &format!("{dir}/water{tag}_{frame}.png"));
+                eprintln!("frame {frame}: {} drops, radius {:.1}, contacts {}", eng.particles.len(), eng.drop_radius(), eng.target_contacts);
+            }
+        }
+        crate::redeem_api::remove_mask("Look Body");
+    }
+}
+
+#[cfg(test)]
+mod jar_wall_tool {
+    /// Not a test: the jar mask as a wall following the glass (MASK_IN ->
+    /// MASK_OUT): the old mask's solid outside kept only within WALL px of
+    /// the jar's inside, and nothing above the rim (FRONT's first opaque row)
+    #[test]
+    #[ignore]
+    fn make_the_jar_wall() {
+        let input = image::open(std::env::var("MASK_IN").unwrap()).unwrap().to_rgba8();
+        let front = image::open(std::env::var("FRONT").unwrap()).unwrap().to_rgba8();
+        let wall: f32 = std::env::var("WALL").unwrap().parse().unwrap();
+        let (w, h) = input.dimensions();
+        let (wu, hu) = (w as usize, h as usize);
+        let rim = (0..h).find(|&y| (0..w).any(|x| front.get_pixel(x, y)[3] > 10)).unwrap();
+        // Distance to the jar's inside (chamfer, two passes)
+        let mut d = vec![f32::MAX; wu * hu];
+        for y in 0..hu {
+            for x in 0..wu {
+                if input.get_pixel(x as u32, y as u32)[3] <= 128 {
+                    d[y * wu + x] = 0.0;
+                }
+            }
+        }
+        let (a, b) = (1.0f32, std::f32::consts::SQRT_2);
+        for y in 0..hu {
+            for x in 0..wu {
+                let mut v = d[y * wu + x];
+                if x > 0 { v = v.min(d[y * wu + x - 1] + a); }
+                if y > 0 {
+                    v = v.min(d[(y - 1) * wu + x] + a);
+                    if x > 0 { v = v.min(d[(y - 1) * wu + x - 1] + b); }
+                    if x + 1 < wu { v = v.min(d[(y - 1) * wu + x + 1] + b); }
+                }
+                d[y * wu + x] = v;
+            }
+        }
+        for y in (0..hu).rev() {
+            for x in (0..wu).rev() {
+                let mut v = d[y * wu + x];
+                if x + 1 < wu { v = v.min(d[y * wu + x + 1] + a); }
+                if y + 1 < hu {
+                    v = v.min(d[(y + 1) * wu + x] + a);
+                    if x + 1 < wu { v = v.min(d[(y + 1) * wu + x + 1] + b); }
+                    if x > 0 { v = v.min(d[(y + 1) * wu + x - 1] + b); }
+                }
+                d[y * wu + x] = v;
+            }
+        }
+        let mut out = image::RgbaImage::new(w, h);
+        let mut solid = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let dist = d[y as usize * wu + x as usize];
+                if y >= rim && dist > 0.0 && dist <= wall {
+                    out.put_pixel(x, y, image::Rgba([0, 204, 230, 255]));
+                    solid += 1;
+                }
+            }
+        }
+        // Light: the alpha is all that counts (a mask is read at 256 px at most),
+        // so grey + alpha, at SIZE px
+        let size: u32 = std::env::var("SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(w);
+        let small = image::imageops::resize(&out, size, size * h / w, image::imageops::FilterType::Triangle);
+        let mut light = image::GrayAlphaImage::new(small.width(), small.height());
+        for (x, y, px) in small.enumerate_pixels() {
+            light.put_pixel(x, y, image::LumaA([0, if px[3] >= 128 { 255 } else { 0 }]));
+        }
+        light.save(std::env::var("MASK_OUT").unwrap()).unwrap();
+        eprintln!("rim at row {rim}; {solid} wall pixels of {}", w * h);
     }
 }

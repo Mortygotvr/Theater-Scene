@@ -1197,6 +1197,8 @@ pub fn register_all() {
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rhai")))
+            // Redeem scripts (custom_rhai) run when their redeem fires: no filter
+            .filter(|p| !std::fs::read_to_string(p).is_ok_and(|s| crate::custom_rhai::is_redeem(&s)))
             .collect();
         paths.sort();
         for path in paths {

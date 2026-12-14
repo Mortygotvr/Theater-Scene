@@ -2,10 +2,10 @@
 
 An OBS Studio plugin, written in Rust, that turns stream events into on-screen effects:
 
-- **Redeems:** throwables that hit your avatar's real outline (not its box), water, fire, lightning, and avatar reactions (bounce, drip, jolt, or any Lua shader). Custom redeems can be written in Lua.
+- **Redeems:** throwables that hit your avatar's real outline (not its box), water, fire, lightning, and avatar reactions (bounce, drip, jolt, or any Lua shader). Custom redeems can be written in Lua or Rhai (`fn on_redeem(params)`, see `scripts/doom.rhai`).
 - **Poses:** saved positions, sizes, filters and volumes for every source in a scene, played back with an animation.
 - **Scene Studio:** a window to place sources, set targets, and edit poses and redeems.
-- **Rhai scripts:** OBS sources and filters written as `.rhai` files, such as the chat, the alerts and the deck. They reload when you save them.
+- **Rhai scripts:** OBS sources and filters written as `.rhai` files, such as the chat, the alerts and the deck, and redeem scripts. They reload when you save them.
 - **Docks** for scene switching and redeems.
 
 Chat and alerts come from a **relay** on `ws://127.0.0.1:41837`. That's served by the [Theater-Reader](https://github.com/Mortygotvr/Theater-Reader) plugin, the Theater Reader app, or anything else speaking the same messages. Poses and redeems fire only from events (redeems, subs, cheers…), never from chat messages.

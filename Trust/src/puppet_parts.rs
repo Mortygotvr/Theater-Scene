@@ -308,7 +308,13 @@ pub fn point(spec: &str, slots: &HashMap<usize, String>, masks: &HashMap<String,
     let v: serde_json::Value = serde_json::from_str(&json).ok()?;
     let real = v.get("source")?.as_str()?.to_string();
     let (w, h) = (v.get("width")?.as_f64()? as f32, v.get("height")?.as_f64()? as f32);
-    let p = v.get("points")?.get(name.trim())?.as_array()?;
+    // Its exact name, else the same name in other capitals ("root": a rig's "Root")
+    let points = v.get("points")?.as_object()?;
+    let name = name.trim();
+    let p = points
+        .get(name)
+        .or_else(|| points.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, p)| p))?
+        .as_array()?;
     let (px, py, depth) = (p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32, p.get(2)?.as_f64()? as f32);
     let place = placement(&real, slots, masks);
     let (x, y) = place(px / w.max(1.0), py / h.max(1.0));

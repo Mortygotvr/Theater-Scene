@@ -56,468 +56,107 @@ pub fn restore_source_to_last_pose(s: &mut crate::StudioSource) {
 /// The script a Lua state runs (execute_custom_script_sync sets it).
 pub(crate) struct RunningScript(pub std::path::PathBuf);
 
-/// Paths a script hands to trust.* that are relative and name a file next to
-/// the script become that file's full path: an imported redeem (.red) brings
-/// its own files, like doom.lua's "filters/swirl.lua". Anything else is left
-/// to the usual lookup (the Theater folder, filters).
+/// The script this Lua state runs, for the paths it hands over
+fn script_of(lua: &Lua) -> Option<std::path::PathBuf> {
+    lua.app_data_ref::<RunningScript>().map(|s| s.0.clone())
+}
+
+/// Relative paths next to the running script become full paths (redeem_api)
+#[cfg(test)]
 fn localize_paths(lua: &Lua, val: &mut serde_json::Value) {
-    fn localize(dir: &std::path::Path, val: &mut serde_json::Value) {
-        match val {
-            serde_json::Value::String(s) => {
-                let path = std::path::Path::new(s.as_str());
-                if !s.starts_with("data:") && s.len() < 1024 && path.is_relative() && path.extension().is_some() {
-                    let full = dir.join(path);
-                    if full.is_file() {
-                        *s = full.to_string_lossy().into_owned();
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| localize(dir, v)),
-            serde_json::Value::Object(map) => map.values_mut().for_each(|v| localize(dir, v)),
-            _ => {}
-        }
-    }
-    let dir = lua
-        .app_data_ref::<RunningScript>()
-        .and_then(|s| s.0.parent().map(|d| d.to_path_buf()));
-    if let Some(dir) = dir {
-        localize(&dir, val);
-    }
+    crate::redeem_api::localize_paths(script_of(lua).as_deref(), val);
 }
 
-/// Fires what a script built, as a redeem dispatch.
-fn dispatch_from_lua(lua: &Lua, mut val: serde_json::Value) -> mlua::Result<bool> {
-    localize_paths(lua, &mut val);
-    let json_str = serde_json::to_string(&val).map_err(|e| mlua::Error::runtime(e.to_string()))?;
-    Ok(crate::studio_app::dispatch_test_redeem_json(&json_str))
+/// The redeem's own key (the global `params.redeem_key`), "" without one
+fn redeem_key_of(lua: &Lua) -> String {
+    lua.globals()
+        .get::<Table>("params")
+        .and_then(|p| p.get::<String>("redeem_key"))
+        .unwrap_or_default()
 }
 
-/// Sets up the global `trust` table in the Lua state.
+/// Sets up the global `trust` table in the Lua state: redeem_api's calls.
 pub fn setup_trust_env(lua: &Lua) -> mlua::Result<()> {
+    use crate::redeem_api::{self as api, Spawn};
     let trust = lua.create_table()?;
 
-    // 1. trust.trigger(payload_or_json) -> bool
-    // Direct dispatch into the core redeem engine. Supports all redeem types:
-    // "webgl-water" (metaball fluid), "image"/"throwable", "webgl-fire",
-    // "webgl-lightning", "reaction".
+    // trust.trigger(payload_or_json) -> bool: a dispatch into the redeem
+    // engine, any type ("webgl-water", "image", "webgl-fire",
+    // "webgl-lightning", "reaction")
     trust.set(
         "trigger",
-        lua.create_function(|lua, val: Value| {
-            match val {
-                Value::String(s) => {
-                    let json_str = s.to_str()?.to_string();
-                    match serde_json::from_str::<serde_json::Value>(&json_str) {
-                        Ok(serde_val) => dispatch_from_lua(lua, serde_val),
-                        Err(_) => Ok(crate::studio_app::dispatch_test_redeem_json(&json_str)),
-                    }
-                }
-                Value::Table(t) => {
-                    let serde_val: serde_json::Value = lua.from_value(Value::Table(t))?;
-                    dispatch_from_lua(lua, serde_val)
-                }
-                _ => Err(mlua::Error::runtime("trust.trigger expects a table or JSON string")),
-            }
+        lua.create_function(|lua, val: Value| match val {
+            Value::String(s) => Ok(api::trigger_text(script_of(lua).as_deref(), &s.to_str()?)),
+            Value::Table(t) => Ok(api::dispatch(script_of(lua).as_deref(), lua.from_value(Value::Table(t))?)),
+            _ => Err(mlua::Error::runtime("trust.trigger expects a table or JSON string")),
         })?,
     )?;
 
-    // 2. trust.spawn_water(opts_table) / trust.spawn_fluid(opts_table)
-    // SPH fluid simulation with metaball surface rendering.
-    let spawn_water = lua.create_function(|lua, opts: Table| {
-        let mut val: serde_json::Value = lua.from_value(Value::Table(opts))?;
-        if let serde_json::Value::Object(ref mut map) = val {
-            map.insert("type".to_string(), serde_json::json!("webgl-water"));
-            if !map.contains_key("redeem_key") {
-                if let Ok(params_tbl) = lua.globals().get::<Table>("params") {
-                    if let Ok(rk) = params_tbl.get::<String>("redeem_key") {
-                        if !rk.is_empty() {
-                            map.insert("redeem_key".to_string(), serde_json::json!(rk));
-                        }
-                    }
-                }
-            }
-        }
-        dispatch_from_lua(lua, val)
-    })?;
-    trust.set("spawn_water", spawn_water.clone())?;
-    trust.set("spawn_fluid", spawn_water)?;
+    let spawner = |kind: Spawn| {
+        lua.create_function(move |lua, opts: Table| {
+            let opts: serde_json::Value = lua.from_value(Value::Table(opts))?;
+            Ok(api::spawn(script_of(lua).as_deref(), &redeem_key_of(lua), kind, opts))
+        })
+    };
+    // SPH fluid with metaball surface rendering
+    trust.set("spawn_water", spawner(Spawn::Water)?)?;
+    trust.set("spawn_fluid", spawner(Spawn::Water)?)?;
+    // Physical throwables: shapes, images, rain, swirl, 3D throw-front, drops
+    trust.set("spawn_throwable", spawner(Spawn::Throwable)?)?;
+    trust.set("spawn_shape", spawner(Spawn::Throwable)?)?;
+    trust.set("spawn_fire", spawner(Spawn::Fire)?)?;
+    trust.set("spawn_lightning", spawner(Spawn::Lightning)?)?;
+    // Impact reactions on the target source
+    trust.set("trigger_reaction", spawner(Spawn::Reaction)?)?;
 
-    // 3. trust.spawn_throwable(opts_table) / trust.spawn_shape(opts_table)
-    // Physical throwables: shapes, images, rain, swirl, 3D throw-front, drops.
-    let spawn_throwable = lua.create_function(|lua, opts: Table| {
-        let mut val: serde_json::Value = lua.from_value(Value::Table(opts))?;
-        if let serde_json::Value::Object(ref mut map) = val {
-            if !map.contains_key("type") {
-                map.insert("type".to_string(), serde_json::json!("image"));
-            }
-            if !map.contains_key("redeem_key") {
-                if let Ok(params_tbl) = lua.globals().get::<Table>("params") {
-                    if let Ok(rk) = params_tbl.get::<String>("redeem_key") {
-                        if !rk.is_empty() {
-                            map.insert("redeem_key".to_string(), serde_json::json!(rk));
-                        }
-                    }
-                }
-            }
-        }
-        dispatch_from_lua(lua, val)
-    })?;
-    trust.set("spawn_throwable", spawn_throwable.clone())?;
-    trust.set("spawn_shape", spawn_throwable)?;
-
-    // 4. trust.spawn_fire(opts_table)
-    // Flamethrower fire bursts.
-    trust.set(
-        "spawn_fire",
-        lua.create_function(|lua, opts: Table| {
-            let mut val: serde_json::Value = lua.from_value(Value::Table(opts))?;
-            if let serde_json::Value::Object(ref mut map) = val {
-                map.insert("type".to_string(), serde_json::json!("webgl-fire"));
-                if !map.contains_key("redeem_key") {
-                    if let Ok(params_tbl) = lua.globals().get::<Table>("params") {
-                        if let Ok(rk) = params_tbl.get::<String>("redeem_key") {
-                            if !rk.is_empty() {
-                                map.insert("redeem_key".to_string(), serde_json::json!(rk));
-                            }
-                        }
-                    }
-                }
-            }
-            dispatch_from_lua(lua, val)
-        })?,
-    )?;
-
-    // 5. trust.spawn_lightning(opts_table)
-    // Lightning strikes from origin edges to target.
-    trust.set(
-        "spawn_lightning",
-        lua.create_function(|lua, opts: Table| {
-            let mut val: serde_json::Value = lua.from_value(Value::Table(opts))?;
-            if let serde_json::Value::Object(ref mut map) = val {
-                map.insert("type".to_string(), serde_json::json!("webgl-lightning"));
-                if !map.contains_key("redeem_key") {
-                    if let Ok(params_tbl) = lua.globals().get::<Table>("params") {
-                        if let Ok(rk) = params_tbl.get::<String>("redeem_key") {
-                            if !rk.is_empty() {
-                                map.insert("redeem_key".to_string(), serde_json::json!(rk));
-                            }
-                        }
-                    }
-                }
-            }
-            dispatch_from_lua(lua, val)
-        })?,
-    )?;
-
-    // 6. trust.trigger_reaction(opts_table)
-    // Impact reactions on the target source.
-    trust.set(
-        "trigger_reaction",
-        lua.create_function(|lua, opts: Table| {
-            let mut val: serde_json::Value = lua.from_value(Value::Table(opts))?;
-            if let serde_json::Value::Object(ref mut map) = val {
-                map.insert("type".to_string(), serde_json::json!("reaction"));
-            }
-            dispatch_from_lua(lua, val)
-        })?,
-    )?;
-
-    // 7. trust.play_sound(path_or_name)
     trust.set(
         "play_sound",
         lua.create_function(|lua, sound: String| {
-            let mut sound = serde_json::Value::String(sound);
-            localize_paths(lua, &mut sound);
-            crate::play_sound_str(sound.as_str().unwrap_or_default());
+            api::play_sound(script_of(lua).as_deref(), &sound);
             Ok(())
         })?,
     )?;
-
-    // 8. trust.sleep(seconds)
-    // Allows scripts to pause between effects/spawns without blocking OBS or the UI.
+    trust.set("sleep", lua.create_function(|_, seconds: f64| {
+        api::sleep(seconds);
+        Ok(())
+    })?)?;
+    trust.set("get_canvas_size", lua.create_function(|_, ()| Ok(api::canvas_size()))?)?;
+    // A collision mask from a picture, with nothing on screen (redeem_api::set_mask)
     trust.set(
-        "sleep",
-        lua.create_function(|_lua, seconds: f64| {
-            if seconds > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(seconds.min(60.0)));
-            }
-            Ok(())
+        "set_mask",
+        lua.create_function(|lua, (name, picture, x, y, w, h, with): (String, String, f32, f32, f32, f32, Option<String>)| {
+            Ok(api::set_mask(script_of(lua).as_deref(), &name, &picture, x, y, w, h, with.as_deref().filter(|w| !w.is_empty())))
         })?,
     )?;
+    trust.set("remove_mask", lua.create_function(|_, name: String| Ok(api::remove_mask(&name)))?)?;
+    // A Puppet point on the canvas: {x, y, depth}, or nil
+    trust.set("puppet_point", lua.create_function(|lua, spec: String| lua.to_value(&api::puppet_point(&spec)))?)?;
 
-    // 9. trust.get_canvas_size() -> (w, h)
-    trust.set(
-        "get_canvas_size",
-        lua.create_function(|_lua, ()| {
-            let (w, h) = crate::obs_source::get_obs_canvas_resolution();
-            Ok((w, h))
-        })?,
-    )?;
-
-    // 10. trust.get_target_pos(target_name) -> (center_x, center_y, width, height, active)
+    // trust.get_target_pos(target_name) -> (center_x, center_y, width, height, active)
     trust.set(
         "get_target_pos",
-        lua.create_function(|_lua, target_name: String| {
-            let state = crate::state::get_state();
-            let hitboxes = state.hitboxes.read();
-            let slots = state.target_slots.read();
-            if let Some((_, hb)) = crate::resolve_target_hitbox(&target_name, &slots, &hitboxes) {
-                let cx = if hb.world_center_x > 0.0 { hb.world_center_x } else { hb.world_x + hb.world_width * 0.5 };
-                let cy = if hb.world_center_y > 0.0 { hb.world_center_y } else { hb.world_y + hb.world_height * 0.5 };
-                Ok((cx, cy, hb.world_width, hb.world_height, hb.active))
-            } else {
-                let (cw, ch) = crate::obs_source::get_obs_canvas_resolution();
-                Ok(((cw as f32) * 0.5, (ch as f32) * 0.5, 0.0f32, 0.0f32, false))
-            }
+        lua.create_function(|_, target_name: String| {
+            let t = api::target_info(&target_name);
+            let f = |k: &str| t[k].as_f64().unwrap_or(0.0) as f32;
+            Ok((f("center_x"), f("center_y"), f("width"), f("height"), t["active"].as_bool().unwrap_or(false)))
         })?,
     )?;
-
-    // 11. trust.get_target_info(target_name) -> table
-    trust.set(
-        "get_target_info",
-        lua.create_function(|lua, target_name: String| {
-            let state = crate::state::get_state();
-            let hitboxes = state.hitboxes.read();
-            let slots = state.target_slots.read();
-            let res = crate::resolve_target_hitbox(&target_name, &slots, &hitboxes);
-            let tbl = lua.create_table()?;
-            if let Some((name, hb)) = res {
-                tbl.set("name", name)?;
-                tbl.set("x", hb.world_x)?;
-                tbl.set("y", hb.world_y)?;
-                tbl.set("width", hb.world_width)?;
-                tbl.set("height", hb.world_height)?;
-                let cx = if hb.world_center_x > 0.0 { hb.world_center_x } else { hb.world_x + hb.world_width * 0.5 };
-                let cy = if hb.world_center_y > 0.0 { hb.world_center_y } else { hb.world_y + hb.world_height * 0.5 };
-                tbl.set("center_x", cx)?;
-                tbl.set("center_y", cy)?;
-                tbl.set("active", hb.active)?;
-            } else {
-                tbl.set("name", target_name)?;
-                let (cw, ch) = crate::obs_source::get_obs_canvas_resolution();
-                tbl.set("x", 0.0)?;
-                tbl.set("y", 0.0)?;
-                tbl.set("width", cw as f32)?;
-                tbl.set("height", ch as f32)?;
-                tbl.set("center_x", (cw as f32) * 0.5)?;
-                tbl.set("center_y", (ch as f32) * 0.5)?;
-                tbl.set("active", false)?;
-            }
-            Ok(tbl)
-        })?,
-    )?;
-
-    // 12. trust.get_targets() -> array of strings
-    trust.set(
-        "get_targets",
-        lua.create_function(|lua, ()| {
-            let state = crate::state::get_state();
-            let sources = state.studio_sources.read();
-            let tgts: Vec<String> = sources.iter().filter(|s| s.is_target).map(|s| s.name.clone()).collect();
-            let arr = lua.create_table()?;
-            for (idx, name) in tgts.into_iter().enumerate() {
-                arr.set(idx + 1, name)?;
-            }
-            Ok(arr)
-        })?,
-    )?;
-
-    // 13. trust.get_sources() -> array of studio source tables
-    trust.set(
-        "get_sources",
-        lua.create_function(|lua, ()| {
-            let state = crate::state::get_state();
-            let sources = state.studio_sources.read();
-            let arr = lua.create_table()?;
-            for (idx, s) in sources.iter().enumerate() {
-                let tbl = lua.create_table()?;
-                tbl.set("name", s.name.clone())?;
-                tbl.set("scene", s.scene.clone())?;
-                tbl.set("slot", s.slot)?;
-                tbl.set("x", s.x)?;
-                tbl.set("y", s.y)?;
-                tbl.set("width", s.width)?;
-                tbl.set("height", s.height)?;
-                tbl.set("roll", s.roll)?;
-                tbl.set("pitch", s.pitch)?;
-                tbl.set("yaw", s.yaw)?;
-                tbl.set("is_target", s.is_target)?;
-                tbl.set("match_obs", s.match_obs)?;
-                tbl.set("is_visible", s.is_visible)?;
-                tbl.set("default_x", s.default_x)?;
-                tbl.set("default_y", s.default_y)?;
-                tbl.set("default_width", s.default_width)?;
-                tbl.set("default_height", s.default_height)?;
-                tbl.set("default_roll", s.default_roll)?;
-
-                let last_pose_opt = crate::studio_app::LAST_SENT_POSE.read().get(&s.name).cloned()
-                    .or_else(|| PRE_REDEEM_POSES.lock().get(&s.name).cloned());
-                if let Some(ref lp) = last_pose_opt {
-                    tbl.set("last_pose_x", lp.x)?;
-                    tbl.set("last_pose_y", lp.y)?;
-                    tbl.set("last_pose_width", lp.width)?;
-                    tbl.set("last_pose_height", lp.height)?;
-                    tbl.set("last_pose_roll", lp.roll)?;
-                    tbl.set("last_pose_pitch", lp.pitch)?;
-                    tbl.set("last_pose_yaw", lp.yaw)?;
-                    tbl.set("last_pose_visible", lp.is_visible)?;
-                } else {
-                    tbl.set("last_pose_x", s.x)?;
-                    tbl.set("last_pose_y", s.y)?;
-                    tbl.set("last_pose_width", s.width)?;
-                    tbl.set("last_pose_height", s.height)?;
-                    tbl.set("last_pose_roll", s.roll)?;
-                    tbl.set("last_pose_pitch", s.pitch)?;
-                    tbl.set("last_pose_yaw", s.yaw)?;
-                    tbl.set("last_pose_visible", s.is_visible)?;
-                }
-
-                arr.set(idx + 1, tbl)?;
-            }
-            Ok(arr)
-        })?,
-    )?;
-
-    // 14. trust.set_source_transform(source_name, opts_table) -> bool
+    trust.set("get_target_info", lua.create_function(|lua, target_name: String| lua.to_value(&api::target_info(&target_name)))?)?;
+    trust.set("get_targets", lua.create_function(|lua, ()| lua.to_value(&api::targets()))?)?;
+    trust.set("get_sources", lua.create_function(|lua, ()| lua.to_value(&api::sources()))?)?;
     trust.set(
         "set_source_transform",
-        lua.create_function(|_, (source_name, opts): (String, Table)| {
-            let state = crate::state::get_state();
-            let mut sources = state.studio_sources.write();
-            if let Some(s) = sources.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&source_name)) {
-                // Ensure pre-redeem snapshot is preserved before mutation
-                {
-                    let mut pre = PRE_REDEEM_POSES.lock();
-                    pre.entry(s.name.clone()).or_insert_with(|| crate::studio_app::SourceTransformSnapshot {
-                        source_name: s.name.clone(),
-                        x: s.x,
-                        y: s.y,
-                        width: s.width,
-                        height: s.height,
-                        roll: s.roll,
-                        pitch: s.pitch,
-                        yaw: s.yaw,
-                        is_visible: s.is_visible,
-                        filters: None,
-                        volume: None,
-                    });
-                }
-                if let Ok(v) = opts.get::<f32>("x") { s.x = v; }
-                if let Ok(v) = opts.get::<f32>("y") { s.y = v; }
-                if let Ok(v) = opts.get::<f32>("width") { s.width = v; }
-                if let Ok(v) = opts.get::<f32>("height") { s.height = v; }
-                if let Ok(v) = opts.get::<f32>("roll") { s.roll = v; }
-                if let Ok(v) = opts.get::<f32>("pitch") { s.pitch = v; }
-                if let Ok(v) = opts.get::<f32>("yaw") { s.yaw = v; }
-                if let Ok(v) = opts.get::<bool>("is_visible") { s.is_visible = v; }
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+        lua.create_function(|lua, (source_name, opts): (String, Table)| {
+            let opts: serde_json::Value = lua.from_value(Value::Table(opts))?;
+            Ok(api::set_source_transform(&source_name, &opts))
         })?,
     )?;
-
-    // 15. trust.move_source(source_name, x, y) -> bool
-    trust.set(
-        "move_source",
-        lua.create_function(|_, (source_name, x, y): (String, f32, f32)| {
-            let state = crate::state::get_state();
-            let mut sources = state.studio_sources.write();
-            if let Some(s) = sources.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&source_name)) {
-                {
-                    let mut pre = PRE_REDEEM_POSES.lock();
-                    pre.entry(s.name.clone()).or_insert_with(|| crate::studio_app::SourceTransformSnapshot {
-                        source_name: s.name.clone(),
-                        x: s.x,
-                        y: s.y,
-                        width: s.width,
-                        height: s.height,
-                        roll: s.roll,
-                        pitch: s.pitch,
-                        yaw: s.yaw,
-                        is_visible: s.is_visible,
-                        filters: None,
-                        volume: None,
-                    });
-                }
-                s.x = x;
-                s.y = y;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })?,
-    )?;
-
-    // 16. trust.reset_source(source_name) -> bool (Restores to last pose sent)
-    trust.set(
-        "reset_source",
-        lua.create_function(|_, source_name: String| {
-            let state = crate::state::get_state();
-            let mut sources = state.studio_sources.write();
-            let mut updated_src: Option<crate::StudioSource> = None;
-            if let Some(s) = sources.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&source_name)) {
-                restore_source_to_last_pose(s);
-                updated_src = Some(s.clone());
-            }
-            drop(sources);
-            if let Some(src) = updated_src {
-                crate::queue_studio_transform_update(&src);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })?,
-    )?;
-
-    // 17. trust.reset_sources() -> usize (Restores all sources to last pose sent)
-    trust.set(
-        "reset_sources",
-        lua.create_function(|_, ()| {
-            let state = crate::state::get_state();
-            let mut sources = state.studio_sources.write();
-            let mut count = 0;
-            let mut updated_sources = Vec::new();
-            for s in sources.iter_mut() {
-                restore_source_to_last_pose(s);
-                updated_sources.push(s.clone());
-                count += 1;
-            }
-            drop(sources);
-            for src in updated_sources {
-                crate::queue_studio_transform_update(&src);
-            }
-            Ok(count)
-        })?,
-    )?;
-
-    // 18. trust.save_source_poses() -> usize (Explicitly snapshots current poses)
-    trust.set(
-        "save_source_poses",
-        lua.create_function(|_, ()| {
-            let state = crate::state::get_state();
-            let sources = state.studio_sources.read();
-            let mut pre = PRE_REDEEM_POSES.lock();
-            let mut last_pose = crate::studio_app::LAST_SENT_POSE.write();
-            for s in sources.iter() {
-                let snap = crate::studio_app::SourceTransformSnapshot {
-                    source_name: s.name.clone(),
-                    x: s.x,
-                    y: s.y,
-                    width: s.width,
-                    height: s.height,
-                    roll: s.roll,
-                    pitch: s.pitch,
-                    yaw: s.yaw,
-                    is_visible: s.is_visible,
-                    filters: None,
-                    volume: None,
-                };
-                pre.insert(s.name.clone(), snap.clone());
-                last_pose.insert(s.name.clone(), snap);
-            }
-            Ok(sources.len())
-        })?,
-    )?;
+    trust.set("move_source", lua.create_function(|_, (name, x, y): (String, f32, f32)| Ok(api::move_source(&name, x, y)))?)?;
+    // Back to the last pose sent
+    trust.set("reset_source", lua.create_function(|_, name: String| Ok(api::reset_source(&name)))?)?;
+    trust.set("reset_sources", lua.create_function(|_, ()| Ok(api::reset_sources()))?)?;
+    // Makes the poses now the ones to go back to
+    trust.set("save_source_poses", lua.create_function(|_, ()| Ok(api::save_source_poses()))?)?;
 
     lua.globals().set("trust", trust)?;
     Ok(())
@@ -555,33 +194,23 @@ fn get_or_load_script_code(script_path: &str) -> Result<String, String> {
     Ok(code)
 }
 
-/// Executes a custom Lua redeem script synchronously in the current thread.
-/// (Used by worker threads and unit tests).
+/// Whether a redeem script is Rhai (its extension), else Lua
+pub fn is_rhai_script(script_path: &str) -> bool {
+    std::path::Path::new(script_path).extension().is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+}
+
+/// Executes a custom redeem script synchronously in the current thread: a
+/// `.rhai` one in Rhai (custom_rhai), any other in Lua. (Used by worker
+/// threads and unit tests.)
 pub fn execute_custom_script_sync(script_path: &str, params: serde_json::Value) -> Result<(), String> {
     let script_path = &crate::studio_app::resolve_script_path(script_path);
     let code = get_or_load_script_code(script_path)?;
 
     // Pre-snapshot current source poses so reset_source(s) can restore accurately
-    {
-        let state = crate::state::get_state();
-        let sources = state.studio_sources.read();
-        let mut pre = PRE_REDEEM_POSES.lock();
-        pre.clear();
-        for s in sources.iter() {
-            pre.insert(s.name.clone(), crate::studio_app::SourceTransformSnapshot {
-                source_name: s.name.clone(),
-                x: s.x,
-                y: s.y,
-                width: s.width,
-                height: s.height,
-                roll: s.roll,
-                pitch: s.pitch,
-                yaw: s.yaw,
-                is_visible: s.is_visible,
-                filters: None,
-                volume: None,
-            });
-        }
+    crate::redeem_api::snapshot_poses();
+
+    if is_rhai_script(script_path) {
+        return crate::custom_rhai::execute(script_path, &code, params);
     }
 
     // No files, programs or loading other code (lua_shield)

@@ -27,8 +27,9 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 mlua = { version = "0.10", features = ["luajit", "vendored", "serialize"] }
 # Redeem packages (.red): a zip of a redeem and the files it uses
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-# Rhai filters (script_filters): OBS filters written as .rhai scripts
-rhai = { version = "1", features = ["sync"] }
+# Rhai filters (script_filters): OBS filters written as .rhai scripts; Rhai
+# redeem scripts (custom_rhai), serde for their values
+rhai = { version = "1", features = ["sync", "serde"] }
 # Text for Rhai sources (script_draw): the font rasterizer egui already uses
 ab_glyph = "0.2"
 

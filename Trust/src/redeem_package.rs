@@ -133,9 +133,18 @@ fn export_with(config: &RedeemConfig, out: &Path, animation_files: &[(String, Pa
             Some(disk) => {
                 let at = files.add_at_root(&disk);
                 set_text(&mut settings, &[field], at);
-                // The file travels itself: its copy in the settings needn't
                 if let (Some(embedded), Some(map)) = (embedded, settings.as_object_mut()) {
-                    map.remove(embedded);
+                    // The picture is in the settings too (as the file is now):
+                    // it shows even where its file can't be read back. A
+                    // sound's file travels alone
+                    match (field == "imageFilePath").then(|| crate::studio_app::encode_file_path_to_data_uri(&disk)).flatten() {
+                        Some(uri) => {
+                            map.insert(embedded.to_string(), serde_json::Value::String(uri));
+                        }
+                        None => {
+                            map.remove(embedded);
+                        }
+                    }
                 }
             }
             // Still embedded in the settings, and travels that way
@@ -448,7 +457,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn pack_named_files(script: &Path, files: &mut Files, missing: &mut Vec<String>, depth: usize) {
     let Ok(source) = std::fs::read_to_string(script) else { return };
     let script_dir = script.parent().unwrap_or(Path::new("")).to_path_buf();
-    let (literals, declared) = named_files(&source);
+    let rhai = script.extension().is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
+    let (literals, declared) = named_files(&source, rhai);
     let named = literals.into_iter().map(|n| (n, false)).chain(declared.into_iter().map(|n| (n, true)));
     for (name, is_declared) in named {
         let found = package_path(&name).and_then(|at| {
@@ -459,7 +469,7 @@ fn pack_named_files(script: &Path, files: &mut Files, missing: &mut Vec<String>,
         });
         match found {
             Some((at, disk)) => {
-                let is_script = disk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua"));
+                let is_script = disk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("rhai"));
                 if files.add_at(&at, &disk) && is_script && depth < MAX_SCRIPT_DEPTH {
                     pack_named_files(&disk, files, missing, depth + 1);
                 }
@@ -472,17 +482,17 @@ fn pack_named_files(script: &Path, files: &mut Files, missing: &mut Vec<String>,
 }
 
 /// Files a script names: its string literals that look like a relative path
-/// to a file ("filters/swirl.lua"), and its `-- @asset <path>` lines, for a
-/// file whose path the script builds instead of writing out.
-fn named_files(source: &str) -> (Vec<String>, Vec<String>) {
-    let literals = crate::lua_shield::string_literals(source)
-        .into_iter()
-        .filter(|s| looks_like_file(s))
-        .collect();
+/// to a file ("filters/swirl.lua"), and its `-- @asset <path>` lines (`//
+/// @asset` in Rhai), for a file whose path the script builds instead of
+/// writing out.
+fn named_files(source: &str, rhai: bool) -> (Vec<String>, Vec<String>) {
+    let literals = if rhai { crate::custom_rhai::string_literals(source) } else { crate::lua_shield::string_literals(source) };
+    let literals = literals.into_iter().filter(|s| looks_like_file(s)).collect();
     let declared = source
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("--")?.trim().strip_prefix("@asset")?;
+            let line = line.trim();
+            let rest = line.strip_prefix(if rhai { "//" } else { "--" })?.trim().strip_prefix("@asset")?;
             rest.starts_with(char::is_whitespace).then(|| rest.trim().to_string())
         })
         .filter(|s| !s.is_empty())
@@ -609,6 +619,16 @@ mod tests {
     ];
 
     #[test]
+    fn a_rhai_script_names_its_files_and_its_comments_dont() {
+        let src = "// it's the jar's \"old.png\"\n// @asset img/fill.png\nfn on_redeem(params) { trust::spawn_throwable(#{ image: \"img/jar_front.png\" }); }";
+        let (literals, declared) = named_files(src, true);
+        assert_eq!(literals, ["img/jar_front.png"]);
+        assert_eq!(declared, ["img/fill.png"]);
+        // Lua's `-- @asset` isn't a Rhai comment
+        assert!(named_files("-- @asset x.png", true).1.is_empty());
+    }
+
+    #[test]
     fn package_paths_stay_inside() {
         assert_eq!(package_path("filters/swirl.lua").as_deref(), Some("filters/swirl.lua"));
         assert_eq!(package_path(".\\sounds\\boom.mp3").as_deref(), Some("sounds/boom.mp3"));
@@ -661,7 +681,10 @@ end
         assert_eq!(report.files, 5);
         assert_eq!(package.settings["customRedeemScript"], "main.lua");
         assert_eq!(package.settings["imageFilePath"], "pic.png");
-        assert!(package.settings.get("imageSrc").is_none(), "the image travels as a file");
+        // The image travels as a file, and in the settings as that file is now
+        // (not the old copy they had)
+        let uri = crate::studio_app::encode_file_path_to_data_uri(&src.join("pics/pic.png")).unwrap();
+        assert_eq!(package.settings["imageSrc"], uri.as_str());
         // The reaction script is the file the script names: packed once
         assert_eq!(package.settings["impactReactions"]["custom_script"]["path"], "fx/glow.lua");
         let threats: Vec<(&str, &str)> = package.threats.iter().map(|(f, t)| (f.as_str(), t.call.as_str())).collect();
@@ -679,6 +702,12 @@ end
         let reaction = &item.config.impact_reactions.as_ref().unwrap()["custom_script"]["path"];
         assert!(Path::new(reaction.as_str().unwrap()).is_file(), "{}", reaction);
         assert!(item.config.image_src.as_deref().unwrap_or("").starts_with("data:image/png;base64,"));
+
+        // Its picture's file gone from the package: the redeem has it still
+        let mut lost = open(&out).unwrap();
+        lost.files.retain(|(at, _)| at != "pic.png");
+        let (bare, _) = install_into(&lost, "Bare", &redeems, &[]).unwrap();
+        assert_eq!(bare.config.image_src.as_deref(), Some(uri.as_str()));
 
         // A second import doesn't replace the first
         let (again, _) = install_into(&package, "Glow", &redeems, &[]).unwrap();

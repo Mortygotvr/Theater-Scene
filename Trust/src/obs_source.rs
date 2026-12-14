@@ -4524,19 +4524,16 @@ unsafe fn get_or_create_radial_glow_tex_with(
     tex
 }
 
-static METABALL_FIELD_TEX: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+static FLUID_KERNEL_TEX: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+const FLUID_KERNEL_SIZE: usize = 128;
 
-/// Dedicated field-contribution sprite for metaball rendering — pure white,
-/// full alpha, with a much wider/flatter falloff (t^0.5) than the fire/
-/// lightning glow texture's steep t^1.8 curve. A metaball "field" needs
-/// generous reach so consecutive particles' contributions still overlap
-/// meaningfully well past their own visual radius; the steep glow falloff
-/// (fine for a tight, bright point-light look) drops off too fast for that,
-/// so particles spaced even a bit apart along a stream never crossed the
-/// threshold *between* them and rendered as separate un-fused circles.
-unsafe fn get_or_create_metaball_field_tex(fns: &ObsGraphicsFns) -> *mut c_void {
+/// The water's kernel: each drop adds (1 - d²)³ to the field out to its
+/// drawn radius (d in radii), smooth to zero at its edge, so the field of
+/// many drops is one smooth surface (filters/metaball.effect; the field
+/// inside water at rest is `fluid::rest_fullness`)
+unsafe fn get_or_create_fluid_kernel_tex(fns: &ObsGraphicsFns) -> *mut c_void {
     {
-        let cache = METABALL_FIELD_TEX.lock();
+        let cache = FLUID_KERNEL_TEX.lock();
         if let Some(&ptr) = cache.as_ref() {
             return ptr as *mut c_void;
         }
@@ -4544,29 +4541,24 @@ unsafe fn get_or_create_metaball_field_tex(fns: &ObsGraphicsFns) -> *mut c_void 
     let Some(create) = fns.gs_texture_create else {
         return std::ptr::null_mut();
     };
-    let center = (GLOW_TEX_SIZE as f32 - 1.0) * 0.5;
-    let mut pixels = vec![0u8; GLOW_TEX_SIZE * GLOW_TEX_SIZE * 4];
-    for y in 0..GLOW_TEX_SIZE {
-        for x in 0..GLOW_TEX_SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt() / center;
-            let t = (1.0 - dist).clamp(0.0, 1.0);
-            let falloff = t.powf(0.5);
-            let idx = (y * GLOW_TEX_SIZE + x) * 4;
+    let n = FLUID_KERNEL_SIZE;
+    let center = n as f32 * 0.5;
+    let mut pixels = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = ((x as f32 + 0.5 - center) / center, (y as f32 + 0.5 - center) / center);
+            let q = (1.0 - (dx * dx + dy * dy)).max(0.0);
+            let idx = (y * n + x) * 4;
             pixels[idx] = 255;
             pixels[idx + 1] = 255;
             pixels[idx + 2] = 255;
-            pixels[idx + 3] = (falloff * 255.0) as u8;
+            pixels[idx + 3] = (q * q * q * 255.0).round() as u8;
         }
     }
-    let row_ptr: *const u8 = pixels.as_ptr();
-    let mip_levels: [*const u8; 1] = [row_ptr];
-    let tex = unsafe {
-        create(GLOW_TEX_SIZE as u32, GLOW_TEX_SIZE as u32, 3 /* GS_RGBA */, 1, mip_levels.as_ptr(), 0)
-    };
+    let mip_levels: [*const u8; 1] = [pixels.as_ptr()];
+    let tex = unsafe { create(n as u32, n as u32, 3 /* GS_RGBA */, 1, mip_levels.as_ptr(), 0) };
     if !tex.is_null() {
-        *METABALL_FIELD_TEX.lock() = Some(tex as usize);
+        *FLUID_KERNEL_TEX.lock() = Some(tex as usize);
     }
     tex
 }
@@ -5104,7 +5096,7 @@ unsafe fn get_or_create_metaball_effect(fns: &ObsGraphicsFns) -> *mut c_void {
 /// from multiple engines sharing the same color merge into one pass.
 unsafe fn render_fluid_field(
     fns: &ObsGraphicsFns,
-    particles: &[(f32, f32, f32)],
+    particles: &[(f32, f32, f32, f32)],
     canvas_w: u32,
     canvas_h: u32,
     metaball_size: f32,
@@ -5119,7 +5111,9 @@ unsafe fn render_fluid_field(
         if let Some(old) = tr_lock.take() {
             unsafe { (fns.gs_texrender_destroy)(old as *mut c_void); }
         }
-        let ptr = unsafe { (fns.gs_texrender_create)(3 /* GS_RGBA */, 0) };
+        // Float: inside water the field sums well past 1 (how thick it is);
+        // 8 bits would cut it off there, flat
+        let ptr = unsafe { (fns.gs_texrender_create)(9 /* GS_RGBA16F */, 0) };
         if ptr.is_null() {
             return std::ptr::null_mut();
         }
@@ -5131,7 +5125,7 @@ unsafe fn render_fluid_field(
     // Wide, flat-falloff field-contribution sprite — its alpha channel IS the
     // field contribution, additively summed below (see the dedicated
     // function's doc comment for why this isn't the fire/lightning glow tex).
-    let field_tex = unsafe { get_or_create_metaball_field_tex(fns) };
+    let field_tex = unsafe { get_or_create_fluid_kernel_tex(fns) };
 
     unsafe {
         (fns.gs_texrender_reset)(texrender);
@@ -5160,16 +5154,14 @@ unsafe fn render_fluid_field(
             blend_func(1, 1);
         }
 
+        // Each drop's kernel across its drawn size (rad x metaball size),
+        // weighted by how faded it is: a fading drop thins the water away
+        // rather than shrinking to a bead
         let size_mult = metaball_size;
-        for &(x, y, rad) in particles {
-            if rad > 0.5 {
-                // Much larger than the particle's own visual size — particles
-                // are emitted at intervals along the stream, and if each
-                // one's field only reaches a little past its own radius,
-                // consecutive particles never overlap enough to cross the
-                // threshold *between* them, showing as a "string of beads"
-                // instead of one connected liquid shape.
-                draw_glow_sprite(fns, field_tex, x, y, rad * size_mult);
+        for &(x, y, rad, weight) in particles {
+            if rad > 0.5 && weight > 0.01 {
+                let d = rad * size_mult;
+                draw_glow_sprite_ex(fns, field_tex, x, y, d, d, 0.0, weight.min(1.0));
             }
         }
 
@@ -5215,7 +5207,11 @@ unsafe fn draw_fluid_metaball(
     // only partially overlap still crosses it and fuses them — a single
     // particle's own center is still comfortably above this (its field peaks
     // near 1.0 thanks to render_fluid_field's linear alpha accumulation).
-    set(b"threshold\0", 0.14);
+    // The surface: where the field is this much (a lone drop's peak is 1,
+    // so it shows, smaller than water's own edge)
+    set(b"threshold\0", 0.45);
+    // The field inside water at rest: thickness 1
+    set(b"full\0", visual.fullness.max(0.6));
     // A crisp, defined liquid edge instead of a soft glow-fade — just enough
     // softness (a couple pixels' worth of field range) to anti-alias the
     // boundary, not the wide gradient a fog-like falloff would give.
@@ -5225,7 +5221,7 @@ unsafe fn draw_fluid_metaball(
     // anime-splash look (flat cel-shaded fill + ink outline) rather than the
     // photoreal glossy water look this used to chase.
     set(b"outline_width\0", 0.05);
-    set(b"noise_strength\0", 18.0);
+    set(b"noise_strength\0", 4.0);
     set(b"noise_scale\0", 22.0);
     set(b"time\0", METABALL_START.elapsed().as_secs_f32());
     set(b"resolution_x\0", canvas_w as f32);
@@ -5233,6 +5229,15 @@ unsafe fn draw_fluid_metaball(
     set(b"flow_dir_x\0", flow.0);
     set(b"flow_dir_y\0", flow.1);
     set(b"round_edge\0", if visual.round_edge { 1.0 } else { 0.0 });
+    set(b"opaque\0", if visual.opaque { 1.0 } else { 0.0 });
+    if let Some(set_color) = fns.gs_effect_set_color {
+        let param = unsafe { get_param(effect, b"shadow_color\0".as_ptr() as *const c_char) };
+        if !param.is_null() {
+            // Alpha 1: a shadow colour is set; 0: the liquid's own, darkened
+            let [r, g, b] = visual.shadow.unwrap_or([0.0; 3]);
+            unsafe { set_color(param, pack_argb(r, g, b, if visual.shadow.is_some() { 1.0 } else { 0.0 })) };
+        }
+    }
 
     // Real visual distortion: refract whatever's actually behind the water
     // (captured just before this draw, since we can't read the render
@@ -5385,6 +5390,162 @@ fn log_fire_diagnostics(wisps: &[f32], sparks: &[f32]) {
     *diag = (now, 0);
 }
 
+/// Pictures redeems draw (redeem_api::PICTURES), by file: (texture, w, h)
+static PICTURE_TEXTURES: parking_lot::Mutex<Option<std::collections::HashMap<String, (usize, u32, u32)>>> = parking_lot::Mutex::new(None);
+static DEPTH_IMAGE_EFFECT: parking_lot::Mutex<Option<usize>> = parking_lot::Mutex::new(None);
+
+/// A picture's texture, read once (graphics thread)
+unsafe fn picture_texture(fns: &ObsGraphicsFns, path: &str) -> Option<(*mut c_void, u32, u32)> {
+    let mut cache = PICTURE_TEXTURES.lock();
+    let cache = cache.get_or_insert_with(Default::default);
+    if let Some(&(t, w, h)) = cache.get(path) {
+        return (t != 0).then_some((t as *mut c_void, w, h));
+    }
+    let create = fns.gs_texture_create?;
+    let made = image::open(path).ok().map(|img| img.to_rgba8()).and_then(|rgba| {
+        let (w, h) = rgba.dimensions();
+        let pixels = rgba.into_raw();
+        let levels: [*const u8; 1] = [pixels.as_ptr()];
+        let tex = unsafe { create(w, h, 3 /* GS_RGBA */, 1, levels.as_ptr(), 0) };
+        (!tex.is_null()).then_some((tex as usize, w, h))
+    });
+    if made.is_none() {
+        trust_log(&format!("[Trust] ⚠️ A redeem's picture can't be read: {}", path));
+    }
+    cache.insert(path.to_string(), made.unwrap_or((0, 0, 0)));
+    made.map(|(t, w, h)| (t as *mut c_void, w, h))
+}
+
+/// The picture shader for pictures behind an avatar: its pixels hidden where
+/// the avatar is nearer than it (as draw_depth_bolts' bolts)
+unsafe fn get_or_create_depth_image_effect(fns: &ObsGraphicsFns) -> *mut c_void {
+    if let Some(&ptr) = DEPTH_IMAGE_EFFECT.lock().as_ref() {
+        return ptr as *mut c_void;
+    }
+    let Some(create) = fns.gs_effect_create else { return std::ptr::null_mut() };
+    let source = "
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d depth_tex;
+uniform float4 quad;
+uniform float4 to_u;
+uniform float4 to_v;
+uniform float4 depth;
+
+sampler_state image_sampler {
+    Filter   = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+sampler_state depth_sampler {
+    Filter   = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VertInOut {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+    VertInOut vert_out;
+    vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+    vert_out.uv  = vert_in.uv;
+    return vert_out;
+}
+
+float4 PSDepthImage(VertInOut vert_in) : TARGET
+{
+    // This pixel on the canvas, then on the Puppet's picture
+    float2 c = quad.xy + vert_in.uv * quad.zw;
+    float2 uv = float2(dot(float3(c, 1.0), to_u.xyz), dot(float3(c, 1.0), to_v.xyz));
+    if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) {
+        if (depth_tex.Sample(depth_sampler, uv).r < depth.x)
+            discard;
+    }
+    return image.Sample(image_sampler, vert_in.uv);
+}
+
+technique Draw
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSDepthImage(vert_in);
+    }
+}
+";
+    let Ok(c_source) = std::ffi::CString::new(source) else { return std::ptr::null_mut() };
+    let effect = unsafe { create(c_source.as_ptr(), std::ptr::null(), std::ptr::null_mut()) };
+    if effect.is_null() {
+        trust_log("[Trust] ⚠️ The picture depth shader didn't compile: pictures behind an avatar are drawn over it");
+        return std::ptr::null_mut();
+    }
+    *DEPTH_IMAGE_EFFECT.lock() = Some(effect as usize);
+    effect
+}
+
+/// The pictures redeems draw: `behind` ones (hidden where their avatar is
+/// nearer: before the milk and throwables), or the others (over everything)
+unsafe fn draw_redeem_pictures(fns: &ObsGraphicsFns, behind: bool) {
+    let pictures = crate::redeem_api::pictures(behind);
+    if pictures.is_empty() {
+        return;
+    }
+    let (Some(get_param), Some(set_texture), Some(set_val), Some(draw_sprite)) =
+        (fns.gs_effect_get_param_by_name, fns.gs_effect_set_texture, fns.gs_effect_set_val, fns.gs_draw_sprite)
+    else {
+        return;
+    };
+    let default = unsafe { (fns.obs_get_base_effect)(0) }; // OBS_EFFECT_DEFAULT
+    let depth_effect = if behind { unsafe { get_or_create_depth_image_effect(fns) } } else { std::ptr::null_mut() };
+    let state = crate::state::get_state();
+    for pic in pictures {
+        let Some((tex, _, _)) = (unsafe { picture_texture(fns, &pic.path) }) else { continue };
+        if pic.w < 1.0 || pic.h < 1.0 {
+            continue;
+        }
+        let view = pic.behind.as_ref().and_then(|(source, _)| {
+            let slots = state.target_slots.read();
+            let masks = state.masks.read();
+            crate::puppet_parts::depth_view(source, &slots, &masks)
+        });
+        let (effect, technique) = match view {
+            Some(_) if !depth_effect.is_null() => (depth_effect, b"Draw\0"),
+            _ => (default, b"Draw\0"),
+        };
+        if effect.is_null() {
+            continue;
+        }
+        let param = |n: &[u8]| unsafe { get_param(effect, n.as_ptr() as *const c_char) };
+        let vec4 = |p: *mut c_void, v: [f32; 4]| {
+            if !p.is_null() {
+                unsafe { set_val(p, v.as_ptr() as *const c_void, 16) };
+            }
+        };
+        unsafe { set_texture(param(b"image\0"), tex) };
+        if let (Some(v), true) = (view, effect == depth_effect) {
+            unsafe { set_texture(param(b"depth_tex\0"), v.texture as *mut c_void) };
+            vec4(param(b"to_u\0"), [v.to_u[0], v.to_u[1], v.to_u[2], 0.0]);
+            vec4(param(b"to_v\0"), [v.to_v[0], v.to_v[1], v.to_v[2], 0.0]);
+            vec4(param(b"quad\0"), [pic.x, pic.y, pic.w, pic.h]);
+            vec4(param(b"depth\0"), [pic.behind.as_ref().map_or(0.0, |b| b.1), 0.0, 0.0, 0.0]);
+        }
+        unsafe {
+            (fns.gs_matrix_push)();
+            if let Some(translate) = fns.gs_matrix_translate3f {
+                translate(pic.x, pic.y, 0.0);
+            }
+            while (fns.gs_effect_loop)(effect, technique.as_ptr() as *const c_char) {
+                draw_sprite(tex, 0, pic.w as u32, pic.h as u32);
+            }
+            (fns.gs_matrix_pop)();
+        }
+    }
+}
+
 unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
     let (Some(get_param), Some(_set_color), Some(_draw_sprite)) = (
         fns.gs_effect_get_param_by_name,
@@ -5409,6 +5570,9 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
     };
 
     let state = crate::state::get_state();
+
+    // Redeems' pictures behind an avatar (a jar's back): under the milk
+    unsafe { draw_redeem_pictures(fns, true) };
 
     // 1. Fluid & fire particles — same underlying particle system, deliberately
     // different treatment: fluid stays flat translucent solid-color quads
@@ -5460,8 +5624,8 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
         // Stored in a BTreeMap to guarantee deterministic draw ordering (oldest engine first,
         // newer on top) and prevent frame-to-frame z-fighting or flickering.
         // (particles, vx_sum, vy_sum, count, max_alpha)
-        let mut groups: std::collections::BTreeMap<(u32, u8, u8, u8, u32), (Vec<(f32, f32, f32)>, f32, f32, u32, f32)> = std::collections::BTreeMap::new();
-        for chunk in fluid_pbuf.chunks_exact(11).take(4096) {
+        let mut groups: std::collections::BTreeMap<(u32, u8, u8, u8, u32), (Vec<(f32, f32, f32, f32)>, f32, f32, u32, f32)> = std::collections::BTreeMap::new();
+        for chunk in fluid_pbuf.chunks_exact(11).take(16384) {
             let (px, py, rad) = (chunk[0], chunk[1], chunk[2]);
             let (r, g, b, a) = (chunk[3], chunk[4], chunk[5], chunk[6]);
             let (vx, vy) = (chunk[7], chunk[8]);
@@ -5470,15 +5634,19 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
             if a > 0.02 && rad > 0.5 {
                 let key = pack_argb(r, g, b, 1.0).to_be_bytes();
                 let entry = groups.entry((engine_id, key[1], key[2], key[3], settings_idx)).or_insert_with(|| (Vec::new(), 0.0, 0.0, 0, 0.0));
-                entry.0.push((px, py, rad));
+                entry.0.push((px, py, rad, a));
                 entry.1 += vx;
                 entry.2 += vy;
                 entry.3 += 1;
                 entry.4 = entry.4.max(a);
             }
         }
-        for ((_engine_id, r, g, b, settings_idx), (particles, vx_sum, vy_sum, count, max_alpha)) in groups {
+        for ((_engine_id, r, g, b, settings_idx), (mut particles, vx_sum, vy_sum, count, max_alpha)) in groups {
             let visual = crate::fluid::water_visual_settings(settings_idx).unwrap_or_default();
+            // A drop's weight: its alpha against the group's freshest (its life)
+            for p in particles.iter_mut() {
+                p.3 = (p.3 / max_alpha.max(1e-3)).min(1.0);
+            }
             let field_tex = unsafe { render_fluid_field(fns, &particles, canvas_w, canvas_h, visual.metaball_size) };
             if !field_tex.is_null() {
                 let n = count.max(1) as f32;
@@ -5625,6 +5793,15 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
         is_particle: 0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, size: 0.0,
     }; buf_len];
     let inst_count = state.physics.read().get_render_instances(&mut instances);
+    // Redeems whose picture changed: their old textures go
+    for id in crate::physics::take_stale_redeem_textures() {
+        let old = REDEEM_TEXTURE_CACHE.lock().as_mut().and_then(|c| c.remove(&id));
+        if let (Some(old), Some(destroy)) = (old, fns.gs_texture_destroy) {
+            for (tex, _, _) in old.frames {
+                unsafe { destroy(tex as *mut c_void); }
+            }
+        }
+    }
     for inst in &instances[..inst_count] {
         if inst.is_particle == 1 {
             let size = inst.size.max(2.0);
@@ -5648,6 +5825,9 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
             }
         }
     }
+
+    // Redeems' pictures over everything (a jar's front): over the milk
+    unsafe { draw_redeem_pictures(fns, false) };
 }
 
 unsafe extern "C" fn source_video_render(data: *mut c_void, effect: *mut c_void) {

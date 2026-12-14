@@ -163,6 +163,28 @@ pub struct RedeemConfig {
     pub stream_speed: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drip_through_percent: Option<f32>,
+    /// Water: how lively (0 calm to 0.99 splashing), how hard the avatar
+    /// holds it, how much its skin slows it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_splash: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_cling: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_skin_drag: Option<f32>,
+    /// Water: how incompressible (1 real water), and how fine the liquid is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_pressure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_resolution: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_tension: Option<f32>,
+    /// Water: how tightly its drops pack against how big they're drawn (the
+    /// engine's drop edge)
+    #[serde(rename = "contain_edge", default, skip_serializing_if = "Option::is_none")]
+    pub water_drop_spacing: Option<f32>,
+    /// How far the drops keep from the mask's edge (unset: as the spacing)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_wall_gap: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_r: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +398,14 @@ impl Default for RedeemConfig {
             stream_mode: Some("grid".to_string()),
             stream_speed: Some(1.0),
             drip_through_percent: Some(50.0),
+            water_splash: None,
+            water_cling: None,
+            water_skin_drag: None,
+            water_pressure: None,
+            water_resolution: None,
+            water_tension: None,
+            water_drop_spacing: None,
+            water_wall_gap: None,
             color_r: Some(38),
             color_g: Some(155),
             color_b: Some(230),
@@ -1850,12 +1880,28 @@ fn lua_effects_in_filters(removed: &std::collections::BTreeSet<String>) -> Vec<L
     effects.into_iter().filter(|e| !removed.contains(&effect_file_name(&e.path))).collect()
 }
 
-/// The custom redeem scripts Theater ships and the ones you made.
+/// Every Rhai redeem script (`fn on_redeem`) directly inside `dir`, sorted
+/// by name: the folder's other .rhai files are filters, sources or docks.
+fn scan_rhai_redeems_dir(dir: &std::path::Path) -> Vec<LuaScriptEntry> {
+    let mut out: Vec<LuaScriptEntry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rhai")))
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|s| crate::custom_rhai::is_redeem(&s)))
+        .filter_map(|path| Some(LuaScriptEntry { name: path.file_stem()?.to_str()?.to_string(), path }))
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// The custom redeem scripts Theater ships and the ones you made, Lua and Rhai.
 pub fn scan_workspace_custom_scripts() -> Vec<LuaScriptEntry> {
     let mut out = Vec::new();
     for dir in [crate::paths::scripts_dir(), crate::paths::user_scripts_dir()] {
         if dir.is_dir() {
-            for entry in scan_lua_scripts_dir(&dir) {
+            for entry in scan_lua_scripts_dir(&dir).into_iter().chain(scan_rhai_redeems_dir(&dir)) {
                 if entry.name.eq_ignore_ascii_case("theater_chat") {
                     continue;
                 }
@@ -5743,7 +5789,7 @@ impl StudioApp {
             let tx = self.file_dialog_tx.clone();
             let ctx_clone = ctx.clone();
             std::thread::spawn(move || {
-                if let Some(path) = pick_file_dialog("Select Custom Redeem Script", "Lua Script | *.lua") {
+                if let Some(path) = pick_file_dialog("Select Custom Redeem Script", "Redeem Scripts (*.lua, *.rhai) | *.lua *.rhai") {
                     let _ = tx.send(FileDialogResult { target: FileDialogTarget::CustomRedeemScript, path });
                     ctx_clone.request_repaint();
                 }
@@ -5954,7 +6000,7 @@ impl StudioApp {
                                                 "webgl-fire" => "🔥 Fire / Flame / Smoke",
                                                 "webgl-lightning" => "⚡ Lightning / Electricity",
                                                 "reaction" => "💥 Reaction Only (No Throwable)",
-                                                "custom" => "📜 Custom Lua Script",
+                                                "custom" => "📜 Custom Script (Lua or Rhai)",
                                                 "puppet" => "🎭 Puppet (Theater Puppet avatar)",
                                                 _ => "🖼️ Image / Throwable",
                                             };
@@ -6019,7 +6065,7 @@ impl StudioApp {
                                                         item.config.stream_mode = None;
                                                         item.is_dirty = true;
                                                     }
-                                                    if ui.selectable_label(item.config.redeem_type == "custom", "📜 Custom Lua Script")
+                                                    if ui.selectable_label(item.config.redeem_type == "custom", "📜 Custom Script (Lua or Rhai)")
                                                         .on_hover_text("Executes a custom .lua script with access to fluids, throwables, fire, lightning, reactions, and delays.")
                                                         .clicked()
                                                     {
@@ -6136,6 +6182,66 @@ impl StudioApp {
                                                 let mut drip = item.config.drip_through_percent.unwrap_or(50.0);
                                                 if ui.add(egui::Slider::new(&mut drip, 0.0..=100.0).step_by(5.0).suffix(" %").text("💦 Drip-Through %")).changed() {
                                                     item.config.drip_through_percent = Some(drip); item.is_dirty = true;
+                                                }
+
+                                                let mut splash = item.config.water_splash.unwrap_or(0.95);
+                                                if ui.add(egui::Slider::new(&mut splash, 0.0..=0.99).step_by(0.01).text("🌊 Splash"))
+                                                    .on_hover_text("How lively the water is: high splashes and sheets, low is calm and smooth.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_splash = Some(splash); item.is_dirty = true;
+                                                }
+                                                let mut cling = item.config.water_cling.unwrap_or(0.3);
+                                                if ui.add(egui::Slider::new(&mut cling, 0.0..=2.0).step_by(0.01).text("🧲 Cling"))
+                                                    .on_hover_text("How hard the avatar holds the water: high hugs the body and runs down it, low bounces and flies off.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_cling = Some(cling); item.is_dirty = true;
+                                                }
+                                                let mut drag = item.config.water_skin_drag.unwrap_or(0.12);
+                                                if ui.add(egui::Slider::new(&mut drag, 0.0..=1.0).step_by(0.01).text("🫧 Skin Drag"))
+                                                    .on_hover_text("How much the avatar's skin slows water running over it: high trickles, low slides off fast.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_skin_drag = Some(drag); item.is_dirty = true;
+                                                }
+                                                let mut pressure = item.config.water_pressure.unwrap_or(1.0);
+                                                if ui.add(egui::Slider::new(&mut pressure, 0.0..=1.8).step_by(0.01).text("🫸 Pressure"))
+                                                    .on_hover_text("1 is real water that can't be squeezed. Less: squishy, it compresses as it piles up. More: springy, it rebounds.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_pressure = Some(pressure); item.is_dirty = true;
+                                                }
+                                                let mut resolution = item.config.water_resolution.unwrap_or(1.0);
+                                                if ui.add(egui::Slider::new(&mut resolution, 0.5..=4.0).step_by(0.1).text("🔬 Resolution"))
+                                                    .on_hover_text("How fine the liquid is: more, smaller drops keep sheets and thin streams whole. Costs more CPU.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_resolution = Some(resolution); item.is_dirty = true;
+                                                }
+                                                let mut tension = item.config.water_tension.unwrap_or(1.0);
+                                                if ui.add(egui::Slider::new(&mut tension, 0.0..=3.0).step_by(0.05).text("💧 Surface Tension"))
+                                                    .on_hover_text("How hard the water holds together: high keeps sheets and rivulets whole and gathers spray into drops; 0 lets drops drift apart.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_tension = Some(tension); item.is_dirty = true;
+                                                }
+                                                let mut spacing = item.config.water_drop_spacing.unwrap_or(0.45);
+                                                if ui.add(egui::Slider::new(&mut spacing, 0.2..=1.0).step_by(0.01).text("↔ Drop Spacing"))
+                                                    .on_hover_text("How far apart the water's drops sit against how big they're drawn: lower packs them closer (one smooth body of water), higher spreads them.")
+                                                    .changed()
+                                                {
+                                                    // The gap to the mask stays where it was
+                                                    item.config.water_wall_gap.get_or_insert(item.config.water_drop_spacing.unwrap_or(0.45));
+                                                    item.config.water_drop_spacing = Some(spacing); item.is_dirty = true;
+                                                }
+
+                                                let mut gap = item.config.water_wall_gap.or(item.config.water_drop_spacing).unwrap_or(0.45);
+                                                if ui.add(egui::Slider::new(&mut gap, 0.0..=1.5).step_by(0.01).text("⇥ Mask Edge Gap"))
+                                                    .on_hover_text("How far the water keeps from the edge of the mask it touches (the avatar, a jar): 0 right against it, higher further off. Doesn't change how the drops pack together.")
+                                                    .changed()
+                                                {
+                                                    item.config.water_wall_gap = Some(gap); item.is_dirty = true;
                                                 }
 
                                                 let mut no_decay = item.config.no_decay.unwrap_or(false);
@@ -6662,14 +6768,16 @@ impl StudioApp {
                                                             for entry in &self.custom_redeem_scripts_list {
                                                                 let path_str = entry.path.to_string_lossy().to_string();
                                                                 let is_sel = item.config.custom_redeem_script.as_deref() == Some(path_str.as_str());
-                                                                if ui.selectable_label(is_sel, format!("📜 {}", entry.name)).clicked() {
+                                                                // Its file name: doom.lua and doom.rhai are both "doom"
+                                                                let file = entry.path.file_name().map_or(entry.name.clone(), |n| n.to_string_lossy().into_owned());
+                                                                if ui.selectable_label(is_sel, format!("📜 {}", file)).clicked() {
                                                                     item.config.custom_redeem_script = Some(path_str);
                                                                     item.is_dirty = true;
                                                                 }
                                                             }
                                                         });
 
-                                                    if ui.button("➕ Browse...").on_hover_text("Select a .lua script file from disk").clicked() {
+                                                    if ui.button("➕ Browse...").on_hover_text("Select a .lua or .rhai redeem script from disk").clicked() {
                                                         custom_redeem_browse_clicked = true;
                                                     }
                                                 });
@@ -7658,6 +7766,7 @@ fn spawn_studio_thread(hidden: bool) {
 
 /// A slider a custom redeem script declares for the Studio's redeem editor,
 /// with a comment line: `-- @param <name> <default> <min> <max> <label…>`
+/// (`// @param …` in a Rhai script)
 /// (e.g. `-- @param swirl_intensity 8 0 20 Swirl strength`). Read from the
 /// file's text: the script is never run to find them.
 #[derive(Debug, Clone, PartialEq)]
@@ -7673,7 +7782,9 @@ pub fn script_sliders(source: &str) -> Vec<ScriptSlider> {
     source
         .lines()
         .filter_map(|line| {
-            let rest = line.trim().strip_prefix("--")?.trim().strip_prefix("@param")?;
+            // `-- @param` in Lua, `// @param` in Rhai
+            let line = line.trim();
+            let rest = line.strip_prefix("--").or_else(|| line.strip_prefix("//"))?.trim().strip_prefix("@param")?;
             if !rest.starts_with(char::is_whitespace) {
                 return None;
             }
@@ -7716,7 +7827,11 @@ fn script_info(path: &std::path::Path) -> ScriptInfo {
             }
         }
         let info = std::fs::read_to_string(path)
-            .map(|s| ScriptInfo { sliders: script_sliders(&s), threats: crate::lua_shield::scan(&s) })
+            .map(|s| ScriptInfo {
+                sliders: script_sliders(&s),
+                // Rhai has no files or programs to block
+                threats: if crate::custom_lua::is_rhai_script(&path.to_string_lossy()) { Vec::new() } else { crate::lua_shield::scan(&s) },
+            })
             .unwrap_or_default();
         cache.insert(path.to_path_buf(), (modified, info.clone()));
         info
@@ -8016,9 +8131,9 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
                 });
                 add_dispatch_params(&mut params, &val);
                 crate::custom_lua::run_custom_redeem_script(&script, params);
-                println!("[Trust] 📜 Custom Lua redeem '{}' running script '{}' targeted at '{}' (trigger: '{}')", target_source_name, script, target_source_name, trigger_text);
+                println!("[Trust] 📜 Custom redeem '{}' running script '{}' targeted at '{}' (trigger: '{}')", target_source_name, script, target_source_name, trigger_text);
             } else {
-                println!("[Trust] ⚠️ Custom Lua redeem '{}' fired but has no script selected", target_source_name);
+                println!("[Trust] ⚠️ Custom redeem '{}' fired but has no script selected", target_source_name);
             }
             return true;
         }
@@ -9239,6 +9354,14 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 fluid_width: None,
                 stream_mode: None,
                 drip_through_percent: None,
+                water_splash: None,
+                water_cling: None,
+                water_skin_drag: None,
+                water_pressure: None,
+                water_resolution: None,
+                water_tension: None,
+                water_drop_spacing: None,
+            water_wall_gap: None,
                 color_r: None,
                 color_g: None,
                 color_b: None,

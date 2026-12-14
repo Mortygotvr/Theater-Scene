@@ -102,9 +102,14 @@ impl StudioApp {
                     self.start_scripts_scan();
                 }
                 ui.menu_button("➕ New", |ui| {
-                    for (kind, label) in [(Kind::Reaction, "🎯 Reaction (Lua shader)"), (Kind::Redeem, "🎁 Redeem script (Lua)"), (Kind::Filter, "🧩 OBS filter (Rhai)")] {
+                    for (kind, lang, label) in [
+                        (Kind::Reaction, Lang::Lua, "🎯 Reaction (Lua shader)"),
+                        (Kind::Redeem, Lang::Rhai, "🎁 Redeem script (Rhai)"),
+                        (Kind::Redeem, Lang::Lua, "🎁 Redeem script (Lua)"),
+                        (Kind::Filter, Lang::Rhai, "🧩 OBS filter (Rhai)"),
+                    ] {
                         if ui.button(label).clicked() {
-                            self.scripts.status = match new_script(kind) {
+                            self.scripts.status = match new_script(kind, lang) {
                                 Ok(path) => {
                                     open_in_editor(&path);
                                     self.scripts.selected = Some(path.clone());
@@ -119,15 +124,15 @@ impl StudioApp {
                     }
                 });
                 ui.menu_button("📂 Add file", |ui| {
-                    for (target, label, title) in [
-                        (FileDialogTarget::LuaEffectScript, "A reaction script…", "Add a Reaction Script"),
-                        (FileDialogTarget::CustomRedeemScript, "A redeem script…", "Add a Redeem Script"),
+                    for (target, label, title, files) in [
+                        (FileDialogTarget::LuaEffectScript, "A reaction script…", "Add a Reaction Script", "Lua Script | *.lua"),
+                        (FileDialogTarget::CustomRedeemScript, "A redeem script (Lua or Rhai)…", "Add a Redeem Script", "Redeem Scripts (*.lua, *.rhai) | *.lua *.rhai"),
                     ] {
                         if ui.button(label).clicked() {
                             let tx = self.file_dialog_tx.clone();
                             let ctx = ctx.clone();
                             std::thread::spawn(move || {
-                                if let Some(path) = pick_file_dialog(title, "Lua Script | *.lua") {
+                                if let Some(path) = pick_file_dialog(title, files) {
                                     let _ = tx.send(FileDialogResult { target, path });
                                     ctx.request_repaint();
                                 }
@@ -164,7 +169,7 @@ impl StudioApp {
                         }
                     });
                 for (kind, title, hint) in [
-                    (Kind::Redeem, "🎁 Redeem scripts", "Lua a redeem can run as its Custom Lua Script: on_redeem runs when it fires"),
+                    (Kind::Redeem, "🎁 Redeem scripts", "Lua or Rhai a redeem can run as its Custom Script: on_redeem runs when it fires"),
                     (Kind::Reaction, "🎯 Reactions", "Shaders Theater runs on a target when it's hit (a redeem's Impact Reaction)"),
                     (Kind::Filter, "🧩 Filters", "OBS filters and sources: Lua ones OBS loads (Tools → Scripts), Rhai ones Theater hosts (the chat, the 360 filters)"),
                 ] {
@@ -752,11 +757,12 @@ fn show_in_folder(path: &Path) {
 
 /// Where a new script of `kind` goes (your folders: the shipped ones may not
 /// be writable), and its first version.
-fn new_script(kind: Kind) -> Result<PathBuf, String> {
-    let (dir, stem, ext) = match kind {
-        Kind::Reaction => (crate::paths::user_filters_dir(), "new_reaction", "lua"),
-        Kind::Redeem => (crate::paths::user_scripts_dir(), "new_redeem", "lua"),
-        Kind::Filter => (crate::paths::user_filters_dir(), "new_filter", "rhai"),
+fn new_script(kind: Kind, lang: Lang) -> Result<PathBuf, String> {
+    let (dir, stem, ext) = match (kind, lang) {
+        (Kind::Reaction, _) => (crate::paths::user_filters_dir(), "new_reaction", "lua"),
+        (Kind::Redeem, Lang::Lua) => (crate::paths::user_scripts_dir(), "new_redeem", "lua"),
+        (Kind::Redeem, Lang::Rhai) => (crate::paths::user_scripts_dir(), "new_redeem", "rhai"),
+        (Kind::Filter, _) => (crate::paths::user_filters_dir(), "new_filter", "rhai"),
     };
     let path = (1..1000)
         .map(|n| dir.join(if n == 1 { format!("{}.{}", stem, ext) } else { format!("{}_{}.{}", stem, n, ext) }))
@@ -765,6 +771,7 @@ fn new_script(kind: Kind) -> Result<PathBuf, String> {
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let text = match kind {
         Kind::Reaction => REACTION_TEMPLATE.replace("{name}", &name),
+        Kind::Redeem if lang == Lang::Rhai => RHAI_REDEEM_TEMPLATE.replace("{name}", &name),
         Kind::Redeem => REDEEM_TEMPLATE.replace("{name}", &name),
         Kind::Filter => FILTER_TEMPLATE.replace("{name}", &name),
     };
@@ -832,7 +839,28 @@ function get_defaults(settings)
 end
 "#;
 
-const REDEEM_TEMPLATE: &str = r#"-- {name}.lua — a custom redeem script: pick it as a redeem's Custom Lua
+const RHAI_REDEEM_TEMPLATE: &str = r#"// {name}.rhai — a custom redeem script in Rhai: pick it as a redeem's
+// Custom Script, and Theater runs on_redeem(params) each time the redeem fires.
+//
+// params: target, user, trigger, wildcards, and each slider below (// @param
+// name default min max label: the redeem's sliders in the Studio). Theater's
+// API is trust::* (trigger_reaction, spawn_throwable, set_source_transform,
+// play_sound, sleep, random…): see doom.rhai.
+
+// @param intensity 1 0 5 Intensity
+
+fn on_redeem(params) {
+    let intensity = params.intensity ?? 1.0;
+    trust::trigger_reaction(#{
+        target: params.target,
+        impactReactions: #{
+            jolt: #{ enabled: true, intensity: 0.2 * intensity, duration_ms: 400 },
+        },
+    });
+}
+"#;
+
+const REDEEM_TEMPLATE: &str = r#"-- {name}.lua — a custom redeem script: pick it as a redeem's Custom
 -- Script, and Theater runs on_redeem(params) each time the redeem fires.
 --
 -- params: target, user, trigger, wildcards, and each slider below (-- @param
@@ -947,6 +975,15 @@ mod tests {
         assert_eq!(d.sliders[0].name, "intensity");
         let f = crate::script_catalog::read_entry(&filter).unwrap();
         assert_eq!((f.kinds.clone(), f.problem.clone(), f.filter_id.clone()), (vec![Kind::Filter], None, Some("t_filter".to_string())));
+
+        // A Rhai redeem: a redeem (not a filter), its slider, and it runs
+        let rhai = dir.join("t_rhai_redeem.rhai");
+        std::fs::write(&rhai, RHAI_REDEEM_TEMPLATE.replace("{name}", "t_rhai_redeem")).unwrap();
+        let x = crate::script_catalog::read_entry(&rhai).unwrap();
+        assert_eq!((x.kinds.clone(), x.problem.clone(), x.filter_id.clone()), (vec![Kind::Redeem], None, None));
+        assert_eq!(x.sliders[0].name, "intensity");
+        crate::custom_lua::execute_custom_script_sync(&rhai.to_string_lossy(), serde_json::json!({ "target": "Nobody" })).unwrap();
+        crate::custom_lua::execute_custom_script_sync(&rhai.to_string_lossy(), serde_json::json!({ "target": "Nobody", "intensity": 2 })).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
