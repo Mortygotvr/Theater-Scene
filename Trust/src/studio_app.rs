@@ -3659,6 +3659,7 @@ impl StudioApp {
                     file.file_name().unwrap_or_default().to_string_lossy(),
                     filename
                 );
+                crate::obs_source::trust_log(&format!("[Import] {}", self.redeem_editor_status));
                 for n in &notes {
                     crate::obs_source::trust_log(&format!("[Import] {n}"));
                 }
@@ -7927,6 +7928,58 @@ pub fn build_redeem_dispatch_json(filename: &str, config: &RedeemConfig) -> Opti
     serde_json::to_string(&val).ok()
 }
 
+/// The target a redeem (`redeem`: its name) hits: the one it names, or when
+/// the scene has no source by that name (a redeem from someone else, or made
+/// for another scene) the stand-in (stand_in_target). Says so either way.
+fn target_here(target: String, redeem: &str) -> String {
+    let state = get_state();
+    let here = |name: &str| {
+        let slots = state.target_slots.read();
+        let hitboxes = state.hitboxes.read();
+        crate::resolve_target_hitbox(name, &slots, &hitboxes).is_some()
+    };
+    // (What a script spawns has no name: its redeem's target was seen to)
+    if target.is_empty() || redeem.is_empty() || here(&target) {
+        return target;
+    }
+    let base = crate::puppet_parts::split(&target).0.to_string();
+    // (name, a target that's seen now), in the Studio's order
+    let sources: Vec<(String, bool)> = {
+        let list: Vec<(String, bool)> = state.studio_sources.read().iter().map(|s| (s.name.clone(), s.is_target)).collect();
+        list.into_iter().map(|(n, t)| { let seen = t && here(&n); (n, seen) }).collect()
+    };
+    if sources.is_empty() {
+        return target;
+    }
+    if sources.iter().any(|(n, _)| n.eq_ignore_ascii_case(&base)) {
+        let msg = format!("⚠️ {redeem}: its target \"{base}\" isn't seen now (hidden, or not ticked as a target in the Studio)");
+        crate::obs_source::trust_log(&format!("[Redeem] {msg}"));
+        show_trigger_status(msg);
+        return target;
+    }
+    let puppets: Vec<String> = crate::redeem_package::puppets()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.get("source")?.as_str().map(str::to_string))
+        .collect();
+    let (msg, target) = match stand_in_target(&target, &sources, &puppets) {
+        Some(t) => (format!("{redeem}: no \"{base}\" in this scene, so it's on \"{t}\""), t),
+        None => (format!("⚠️ {redeem}: no \"{base}\" in this scene: pick its target in the Redeem Editor"), target),
+    };
+    crate::obs_source::trust_log(&format!("[Redeem] {msg}"));
+    show_trigger_status(msg);
+    target
+}
+
+/// For a `target` the scene hasn't: the first Puppet seen in it, or its only
+/// target; the same body part of it. None when there's no telling.
+/// `sources`: the scene's, and whether each is a target seen now.
+fn stand_in_target(target: &str, sources: &[(String, bool)], puppets: &[String]) -> Option<String> {
+    let seen: Vec<&String> = sources.iter().filter(|(_, seen)| *seen).map(|(n, _)| n).collect();
+    let name = seen.iter().find(|n| puppets.contains(n)).or(if seen.len() == 1 { seen.first() } else { None })?;
+    Some(crate::puppet_parts::with_part(name, crate::puppet_parts::split(target).1))
+}
+
 pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
         return false;
@@ -7962,6 +8015,7 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
     } else {
         target.to_string()
     };
+    let target_source_name = target_here(target_source_name, val.get("name").and_then(|n| n.as_str()).unwrap_or(""));
 
     let (center_x, center_y) = if let (Some(tx), Some(ty)) = (
         val.get("target_x").or_else(|| val.get("targetX")).and_then(|v| v.as_f64()),
@@ -8192,6 +8246,20 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_the_scene_hasnt_gets_a_stand_in() {
+        let s = |list: &[(&str, bool)]| list.iter().map(|(n, t)| (n.to_string(), *t)).collect::<Vec<_>>();
+        let puppets = ["Elsewhere".to_string(), "Mine".to_string()];
+        let scene = s(&[("Chat", true), ("Mine", true), ("Camera", false)]);
+        assert_eq!(stand_in_target("Theirs", &scene, &puppets).as_deref(), Some("Mine"));
+        assert_eq!(stand_in_target("Theirs:head", &scene, &puppets).as_deref(), Some("Mine:head"));
+        // No Puppet: the only target, never a guess between two
+        assert_eq!(stand_in_target("Theirs", &s(&[("Model", true), ("Chat", false)]), &[]).as_deref(), Some("Model"));
+        assert_eq!(stand_in_target("Theirs", &s(&[("Model", true), ("Chat", true)]), &[]), None);
+        // A Puppet that isn't seen isn't one
+        assert_eq!(stand_in_target("Theirs", &s(&[("Mine", false)]), &puppets), None);
+    }
 
     /// A glass picture (Theater Rig's): walls alpha 220, glass body 150. The
     /// Settings' threshold (10): all of it solid; its own threshold of 180:

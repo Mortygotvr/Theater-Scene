@@ -4,7 +4,7 @@
 //! reaction scripts, a GLB prefab, and the Theater Puppet animations it plays
 //! — so a redeem made on one PC works on another from that one file.
 //! Importing unpacks it into its own folder in redeems/, after lua_shield has
-//! checked its scripts; its animations go to the Puppets' Animation folder.
+//! checked its scripts; its animations go in Theater Puppet's library.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ fn puppet_animation_files() -> (Vec<(String, PathBuf)>, Vec<String>) {
 }
 
 /// The Puppet sources (Puppet's `list`); None when Theater Puppet isn't loaded
-fn puppets() -> Option<Vec<serde_json::Value>> {
+pub(crate) fn puppets() -> Option<Vec<serde_json::Value>> {
     let out = crate::obs_procs::call_proc_json(PUPPET_PROC, r#"{"action":"list"}"#)?;
     let v: serde_json::Value = serde_json::from_str(&out).ok()?;
     Some(v.get("puppets").and_then(|p| p.as_array()).cloned().unwrap_or_default())
@@ -320,48 +320,80 @@ pub fn open(path: &Path) -> Result<Package, String> {
 }
 
 /// Adds `package` to the Studio's redeems, named after `name`; its Puppet
-/// animations go to the Puppets' Animation folder (a Puppet without one gets
-/// Theater's `animations` folder). Returns the redeem and what to tell.
+/// animations go in Puppet's library, which every Puppet plays (Puppet
+/// Configuration → 🎬 Animations). Returns the redeem and what to tell.
 pub fn install(package: &Package, name: &str) -> Result<(RedeemItem, Vec<String>), String> {
-    let has_animations = package.settings.get(ANIMATIONS_FIELD).and_then(|a| a.as_array()).is_some_and(|a| !a.is_empty());
-    let default = crate::paths::data_dir().join(ANIMATIONS);
-    let mut notes = Vec::new();
-    let (mut dests, mut point_at_default) = (Vec::new(), Vec::new());
-    if has_animations {
-        match puppets() {
-            None => {
-                dests.push(default.clone());
-                notes.push(format!("Theater Puppet isn't loaded: its animations are in {} (set it as Puppet's Animation folder)", default.display()));
-            }
-            Some(list) => {
-                for p in &list {
-                    let folder = p.get("animation_folder").and_then(|f| f.as_str()).unwrap_or("").trim().to_string();
-                    if folder.is_empty() {
-                        point_at_default.extend(p.get("source").and_then(|s| s.as_str()).map(str::to_string));
-                    } else if !dests.iter().any(|d: &PathBuf| same_file(d, Path::new(&folder))) {
-                        dests.push(PathBuf::from(folder));
-                    }
-                }
-                if dests.is_empty() || !point_at_default.is_empty() {
-                    dests.push(default.clone());
-                }
+    let redeems = crate::studio_app::get_redeems_dir();
+    let animations = packed_animations(&package.settings);
+    let puppet_here = animations.is_empty() || puppets().is_some();
+    // Without Puppet running, its library's folder: it reads it when it starts
+    let library = crate::paths::config_dir().parent().unwrap_or(Path::new("")).join("theater-puppet").join(ANIMATIONS);
+    let dirs = if puppet_here { Vec::new() } else { vec![library] };
+    let (mut item, mut notes) = install_into(package, name, &redeems, &dirs)?;
+    if puppet_here {
+        let folder = redeems.join(Path::new(&item.filename).file_stem().unwrap_or_default());
+        let mut renamed = false;
+        for at in &animations {
+            let args = serde_json::json!({ "action": "anim_add", "path": on_disk(&folder, at).to_string_lossy() });
+            let (note, clips) = animation_added(at, crate::obs_procs::call_proc_json(PUPPET_PROC, &args.to_string()).as_deref());
+            notes.push(note);
+            if let Some((from, to)) = clips {
+                renamed |= rename_clip(&mut item.config, &from, &to);
             }
         }
+        if renamed {
+            crate::studio_app::save_redeem_to_disk(&mut item)?;
+        }
+    } else {
+        notes.push("Theater Puppet isn't loaded: it plays them once it is".to_string());
     }
-    let (item, more) = install_into(package, name, &crate::studio_app::get_redeems_dir(), &dests)?;
-    notes.extend(more);
     // Made for a Puppet source by name: its maker's
     if let (Some(source), Some(list)) = (text(&package.settings, &["puppet", "source"]), puppets()) {
         if !source.contains('{') && !list.iter().any(|p| p.get("source").and_then(|s| s.as_str()) == Some(source.as_str())) {
             notes.push(format!("⚠ it's for the Puppet source \"{source}\", which isn't here: pick yours in the redeem"));
         }
     }
-    for source in point_at_default {
-        let args = serde_json::json!({ "action": "avatar_set", "source": source, "values": { "animation_folder": default.to_string_lossy() } });
-        let _ = crate::obs_procs::call_proc_json(PUPPET_PROC, &args.to_string());
-        notes.push(format!("{source}'s Animation folder is now {}", default.display()));
-    }
     Ok((item, notes))
+}
+
+/// The package paths of the Puppet animations it brings
+fn packed_animations(settings: &serde_json::Value) -> Vec<String> {
+    settings
+        .get(ANIMATIONS_FIELD)
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().and_then(package_path)).collect())
+        .unwrap_or_default()
+}
+
+/// What Puppet's `anim_add` answered for the animation `at`: what to tell,
+/// and (its clip's name, the name it goes by here) when the library had
+/// another file of that name.
+fn animation_added(at: &str, answer: Option<&str>) -> (String, Option<(String, String)>) {
+    let file = at.rsplit('/').next().unwrap_or(at);
+    let v: serde_json::Value = answer.and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+    if v.get("ok").and_then(|o| o.as_bool()) != Some(true) {
+        let why = v.get("error").and_then(|e| e.as_str()).unwrap_or("Puppet didn't answer");
+        return (format!("⚠ animation {file} not added to Puppet: {why}"), None);
+    }
+    // A DAE's clip is named after its file
+    let stem = |f: &str| Path::new(f).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let added = v.get("file").and_then(|f| f.as_str()).unwrap_or(file);
+    let renamed = file.to_lowercase().ends_with(".dae") && stem(added) != stem(file);
+    (format!("Animation {added} added to Puppet"), renamed.then(|| (stem(file), stem(added))))
+}
+
+/// The redeem's animation `from` (its Puppet action's, its reaction's) made `to`
+fn rename_clip(config: &mut RedeemConfig, from: &str, to: &str) -> bool {
+    let reaction = config.impact_reactions.as_mut().and_then(|r| r.pointer_mut("/puppet_animation/clip"));
+    let action = config.puppet.as_mut().and_then(|p| p.get_mut("clip"));
+    let mut changed = false;
+    for clip in [reaction, action].into_iter().flatten() {
+        if clip.as_str() == Some(from) {
+            *clip = serde_json::json!(to);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Unpacks `package` as a new redeem named after `name` (made unique): its
@@ -436,7 +468,7 @@ fn install_into(package: &Package, name: &str, redeems: &Path, animation_dirs: &
     }
 
     // Its Puppet animations: where the Puppets look
-    let wanted: Vec<String> = settings.get(ANIMATIONS_FIELD).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let wanted = packed_animations(&settings);
     for at in wanted {
         let Some((_, bytes)) = package.files.iter().find(|(p, _)| *p == at) else { continue };
         let name = at.rsplit('/').next().unwrap_or(&at).to_string();
@@ -973,6 +1005,21 @@ end
         assert!(report.missing[0].contains("Gone Dance"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn puppets_answer_about_an_animation_is_told() {
+        let (note, renamed) = animation_added("animations/Knocked Out.dae", Some(r#"{"ok":true,"file":"Knocked Out.dae","clips":[]}"#));
+        assert!(note.contains("added") && renamed.is_none(), "{note}");
+        // Another "Knocked Out" was there: the redeem plays its own
+        let (_, renamed) = animation_added("animations/Knocked Out.dae", Some(r#"{"ok":true,"file":"Knocked Out (2).dae","clips":[]}"#));
+        let (from, to) = renamed.unwrap();
+        let mut c = RedeemConfig::default();
+        c.impact_reactions = Some(serde_json::json!({ "puppet_animation": { "enabled": true, "clip": "Knocked Out" } }));
+        assert!(rename_clip(&mut c, &from, &to));
+        assert_eq!(c.impact_reactions.unwrap()["puppet_animation"]["clip"], "Knocked Out (2)");
+        assert!(animation_added("animations/x.dae", Some(r#"{"ok":false,"error":"no Hips bone"}"#)).0.contains("no Hips bone"));
+        assert!(animation_added("animations/x.dae", None).0.starts_with('⚠'));
     }
 
     #[test]
