@@ -29,6 +29,12 @@ const ASSET_FIELDS: &[(&str, Option<&str>)] = &[
 const ANIMATIONS: &str = "animations";
 /// The setting listing them (package paths), read back on import
 const ANIMATIONS_FIELD: &str = "theaterAnimations";
+/// Settings whose text isn't looked through for files: names, and Puppet's
+/// own (its GLB is handled apart)
+const NOT_FILES: &[&str] = &["name", "target", "triggers", "wildcards", "puppet", ANIMATIONS_FIELD];
+/// The files a full path in a script or a setting may bring along: pictures,
+/// sounds and models, nothing that could be someone's documents
+const MEDIA: &[&str] = &["mp3", "wav", "ogg", "flac", "aac", "m4a", "png", "jpg", "jpeg", "webp", "gif", "glb"];
 /// Theater Puppet's procedure
 const PUPPET_PROC: &str = "theater_puppet_command";
 
@@ -120,7 +126,7 @@ fn export_with(config: &RedeemConfig, out: &Path, animation_files: &[(String, Pa
         match find_script(&raw) {
             Some(disk) => {
                 let at = files.add_at_root(&disk);
-                pack_named_files(&disk, &mut files, &mut missing, 0);
+                pack_named_files(&disk, &at, &mut files, &mut missing, 0);
                 set_text(&mut settings, &[SCRIPT_FIELD], at);
             }
             None => missing.push(raw),
@@ -128,7 +134,21 @@ fn export_with(config: &RedeemConfig, out: &Path, animation_files: &[(String, Pa
     }
 
     for &(field, embedded) in ASSET_FIELDS {
-        let Some(raw) = text(&settings, &[field]) else { continue };
+        let raw = text(&settings, &[field]);
+        // A sound only the settings still have (its file moved or deleted)
+        // goes back to being a file
+        if let (Some(key), None) = (embedded.filter(|_| field != "imageFilePath"), raw.as_deref().and_then(find_asset)) {
+            if let Some((uri, bytes)) = text(&settings, &[key]).and_then(|uri| data_uri_bytes(&uri).map(|b| (uri, b))) {
+                let name = raw.as_deref().and_then(|r| Path::new(r).file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| key.to_string());
+                let at = files.add_bytes_at_root(&format!("{}.{}", file_stem_from(&name), crate::studio_app::sound_extension(&uri)), bytes);
+                if let Some(map) = settings.as_object_mut() {
+                    map.insert(field.to_string(), serde_json::Value::String(at));
+                    map.remove(key);
+                }
+                continue;
+            }
+        }
+        let Some(raw) = raw else { continue };
         match find_asset(&raw) {
             Some(disk) => {
                 let at = files.add_at_root(&disk);
@@ -165,6 +185,7 @@ fn export_with(config: &RedeemConfig, out: &Path, animation_files: &[(String, Pa
         match find_script(&raw) {
             Some(disk) => {
                 let at = files.add_at_root(&disk);
+                pack_named_files(&disk, &at, &mut files, &mut missing, 0);
                 set_text(&mut settings, &keys, at);
             }
             None => missing.push(raw),
@@ -180,6 +201,16 @@ fn export_with(config: &RedeemConfig, out: &Path, animation_files: &[(String, Pa
                     set_text(&mut settings, &["puppet", "glb"], at);
                 }
                 None => missing.push(raw),
+            }
+        }
+    }
+
+    // Any other setting naming a picture or a sound
+    if let Some(map) = settings.as_object_mut() {
+        for (key, value) in map.iter_mut() {
+            let known = key == SCRIPT_FIELD || ASSET_FIELDS.iter().any(|(f, e)| key == f || e.is_some_and(|e| key == e));
+            if !known && !NOT_FILES.contains(&key.as_str()) {
+                pack_media(value, &mut files, &mut missing);
             }
         }
     }
@@ -232,7 +263,7 @@ pub fn open(path: &Path) -> Result<Package, String> {
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("{} isn't a redeem package: {}", path.display(), e))?;
     let mut settings = None;
-    let mut files = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut unpacked = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -253,11 +284,24 @@ pub fn open(path: &Path) -> Result<Package, String> {
         if unpacked > MAX_UNPACKED {
             return Err(format!("The package unpacks to more than {} MB", MAX_UNPACKED / (1024 * 1024)));
         }
-        if at == SETTINGS {
-            settings = Some(serde_json::from_slice(&bytes).map_err(|e| format!("Its {} doesn't read: {}", SETTINGS, e))?);
-        } else {
-            files.push((at, bytes));
-        }
+        files.push((at, bytes));
+    }
+    // Unzipped and zipped again, it may all be in a folder: the settings
+    // nearest the root say which
+    let is_settings = |at: &str| at.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(SETTINGS));
+    let found = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (at, _))| is_settings(at) && !at.starts_with("__MACOSX/"))
+        .min_by_key(|(_, (at, _))| at.matches('/').count())
+        .map(|(i, _)| i);
+    if let Some(i) = found {
+        let (at, bytes) = files.remove(i);
+        let folder = at[..at.len() - SETTINGS.len()].to_string();
+        // (Some editors save a mark at the start of the text)
+        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        settings = Some(serde_json::from_slice(json).map_err(|e| format!("Its {} doesn't read: {}", SETTINGS, e))?);
+        files = files.into_iter().filter_map(|(at, b)| at.strip_prefix(folder.as_str()).map(|a| (a.to_string(), b))).collect();
     }
     let settings: serde_json::Value =
         settings.ok_or_else(|| format!("The package has no {}: it isn't a redeem", SETTINGS))?;
@@ -306,6 +350,12 @@ pub fn install(package: &Package, name: &str) -> Result<(RedeemItem, Vec<String>
     }
     let (item, more) = install_into(package, name, &crate::studio_app::get_redeems_dir(), &dests)?;
     notes.extend(more);
+    // Made for a Puppet source by name: its maker's
+    if let (Some(source), Some(list)) = (text(&package.settings, &["puppet", "source"]), puppets()) {
+        if !source.contains('{') && !list.iter().any(|p| p.get("source").and_then(|s| s.as_str()) == Some(source.as_str())) {
+            notes.push(format!("⚠ it's for the Puppet source \"{source}\", which isn't here: pick yours in the redeem"));
+        }
+    }
     for source in point_at_default {
         let args = serde_json::json!({ "action": "avatar_set", "source": source, "values": { "animation_folder": default.to_string_lossy() } });
         let _ = crate::obs_procs::call_proc_json(PUPPET_PROC, &args.to_string());
@@ -340,6 +390,15 @@ fn install_into(package: &Package, name: &str, redeems: &Path, animation_dirs: &
             .then(|| on_disk(&folder, &at).to_string_lossy().into_owned())
     };
     let mut settings = package.settings.clone();
+    // The picture and sounds go in the settings straight from the package:
+    // not read back from the files just written, which an antivirus may hold
+    for &(field, embedded) in ASSET_FIELDS {
+        let Some(key) = embedded else { continue };
+        let Some(at) = text(&settings, &[field]).and_then(|raw| package_path(&raw)) else { continue };
+        if let (Some((_, bytes)), Some(map)) = (package.files.iter().find(|(p, _)| *p == at), settings.as_object_mut()) {
+            map.insert(key.to_string(), serde_json::Value::String(crate::studio_app::bytes_to_data_uri(Path::new(&at), bytes)));
+        }
+    }
     let mut fields: Vec<Vec<String>> = std::iter::once(SCRIPT_FIELD)
         .chain(ASSET_FIELDS.iter().map(|(f, _)| *f))
         .map(|f| vec![f.to_string()])
@@ -355,8 +414,28 @@ fn install_into(package: &Package, name: &str, redeems: &Path, animation_dirs: &
         }
     }
 
-    // Its Puppet animations: where the Puppets look
+    if let Some(map) = settings.as_object_mut() {
+        for (key, value) in map.iter_mut() {
+            if !NOT_FILES.contains(&key.as_str()) {
+                localize_media(value, &unpacked);
+            }
+        }
+    }
+
     let mut notes = Vec::new();
+    if let Some(script) = text(&settings, &[SCRIPT_FIELD]) {
+        if let Some(why) = script_problem(Path::new(&script)) {
+            notes.push(format!("⚠ its script can't run here: {why}"));
+        }
+    }
+    for &(field, embedded) in ASSET_FIELDS {
+        let Some(raw) = text(&settings, &[field]) else { continue };
+        if find_asset(&raw).is_none() && !embedded.is_some_and(|e| text(&settings, &[e]).is_some()) {
+            notes.push(format!("⚠ {} isn't in the package: choose that file again", raw.rsplit(['/', '\\']).next().unwrap_or(&raw)));
+        }
+    }
+
+    // Its Puppet animations: where the Puppets look
     let wanted: Vec<String> = settings.get(ANIMATIONS_FIELD).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     for at in wanted {
         let Some((_, bytes)) = package.files.iter().find(|(p, _)| *p == at) else { continue };
@@ -409,6 +488,9 @@ fn install_into(package: &Package, name: &str, redeems: &Path, animation_dirs: &
 #[derive(Default)]
 struct Files {
     entries: Vec<(String, PathBuf)>,
+    /// What to write, by path in the package, for those that aren't their
+    /// file on disk as it is
+    contents: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl Files {
@@ -437,13 +519,29 @@ impl Files {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_string());
-        let mut at = name.clone();
+        let at = self.free_at_root(&name);
+        self.entries.push((at.clone(), disk.to_path_buf()));
+        at
+    }
+
+    /// Packs `bytes` at the package's root as `name` (add_at_root's naming).
+    fn add_bytes_at_root(&mut self, name: &str, bytes: Vec<u8>) -> String {
+        if let Some((at, _)) = self.contents.iter().find(|(_, b)| **b == bytes) {
+            return at.clone();
+        }
+        let at = self.free_at_root(name);
+        self.entries.push((at.clone(), PathBuf::new()));
+        self.contents.insert(at.clone(), bytes);
+        at
+    }
+
+    fn free_at_root(&self, name: &str) -> String {
+        let mut at = name.to_string();
         let mut n = 2;
-        while at == SETTINGS || self.has(&at) {
+        while at.eq_ignore_ascii_case(SETTINGS) || self.entries.iter().any(|(p, _)| p.eq_ignore_ascii_case(&at)) {
             at = format!("{}-{}", n, name);
             n += 1;
         }
-        self.entries.push((at.clone(), disk.to_path_buf()));
         at
     }
 }
@@ -452,13 +550,108 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
+/// The bytes of a base64 data URI
+fn data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let (head, data) = uri.split_once(";base64,")?;
+    head.starts_with("data:").then_some(())?;
+    base64::prelude::BASE64_STANDARD.decode(data.trim()).ok().filter(|b| !b.is_empty())
+}
+
+fn is_media(path: &str) -> bool {
+    path.len() < 1024
+        && !path.starts_with("data:")
+        && !path.contains("://")
+        && Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| MEDIA.contains(&e.to_lowercase().as_str()))
+}
+
+/// Packs the pictures and sounds `value` names, which then names them in the
+/// package. A full path to no file is missing; another text may not be a file.
+fn pack_media(value: &mut serde_json::Value, files: &mut Files, missing: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) if is_media(s) && !files.has(s) => match find_asset(s) {
+            Some(disk) => *s = files.add_at_root(&disk),
+            None if package_path(s).is_none() && !missing.contains(s) => missing.push(s.clone()),
+            None => {}
+        },
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| pack_media(v, files, missing)),
+        serde_json::Value::Object(m) => m.values_mut().for_each(|v| pack_media(v, files, missing)),
+        _ => {}
+    }
+}
+
+/// pack_media's way back: names in the package become the unpacked files.
+fn localize_media(value: &mut serde_json::Value, unpacked: &dyn Fn(&str) -> Option<String>) {
+    match value {
+        serde_json::Value::String(s) if is_media(s) => {
+            if let Some(full) = unpacked(s) {
+                *s = full;
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| localize_media(v, unpacked)),
+        serde_json::Value::Object(m) => m.values_mut().for_each(|v| localize_media(v, unpacked)),
+        _ => {}
+    }
+}
+
+/// Why a custom redeem script can't run on this PC: not there, or it doesn't
+/// compile (nothing of it is run).
+fn script_problem(script: &Path) -> Option<String> {
+    let found = find_script(&script.to_string_lossy());
+    let name = script.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let Some(found) = found else { return Some(format!("{name} isn't in the package")) };
+    let source = match std::fs::read_to_string(&found) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{name}: {e}")),
+    };
+    let checked = if crate::custom_lua::is_rhai_script(&found.to_string_lossy()) {
+        crate::custom_rhai::check(&source)
+    } else {
+        crate::lua_shield::sandboxed_lua().and_then(|lua| lua.load(&source).into_function().map(|_| ())).map_err(|e| e.to_string())
+    };
+    checked.err().map(|e| format!("{name}: {e}"))
+}
+
+/// `source` with the full path `from` in quotes made `to`; None when it isn't
+/// written there that way.
+fn rewrite_path(source: &str, from: &str, to: &str) -> Option<String> {
+    let mut out = source.to_string();
+    for raw in [from.to_string(), from.replace('\\', "\\\\")] {
+        for (open, close) in [("\"", "\""), ("'", "'"), ("`", "`"), ("[[", "]]")] {
+            out = out.replace(&format!("{open}{raw}{close}"), &format!("{open}{to}{close}"));
+        }
+    }
+    (out != source).then_some(out)
+}
+
 /// Packs the files `script` names (named_files), and the ones the scripts
-/// among them name.
-fn pack_named_files(script: &Path, files: &mut Files, missing: &mut Vec<String>, depth: usize) {
-    let Ok(source) = std::fs::read_to_string(script) else { return };
+/// among them name. `packed_at`: where the script is in the package. A
+/// picture or sound it names by its full path goes at the package's root, and
+/// the packed script names it there.
+fn pack_named_files(script: &Path, packed_at: &str, files: &mut Files, missing: &mut Vec<String>, depth: usize) {
+    let Ok(mut source) = std::fs::read_to_string(script) else { return };
     let script_dir = script.parent().unwrap_or(Path::new("")).to_path_buf();
     let rhai = script.extension().is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
     let (literals, declared) = named_files(&source, rhai);
+    let mut rewritten = false;
+    let strings = if rhai { crate::custom_rhai::string_literals(&source) } else { crate::lua_shield::string_literals(&source) };
+    for full in strings.into_iter().filter(|s| is_media(s) && Path::new(s).is_absolute()) {
+        if !Path::new(&full).is_file() {
+            if !missing.contains(&full) {
+                missing.push(full);
+            }
+            continue;
+        }
+        let at = files.add_at_root(Path::new(&full));
+        // (Written twice, the first rewrite did both)
+        if let Some(new) = rewrite_path(&source, &full, &at) {
+            source = new;
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        files.contents.insert(packed_at.to_string(), source.into_bytes());
+    }
     let named = literals.into_iter().map(|n| (n, false)).chain(declared.into_iter().map(|n| (n, true)));
     for (name, is_declared) in named {
         let found = package_path(&name).and_then(|at| {
@@ -471,7 +664,7 @@ fn pack_named_files(script: &Path, files: &mut Files, missing: &mut Vec<String>,
             Some((at, disk)) => {
                 let is_script = disk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("rhai"));
                 if files.add_at(&at, &disk) && is_script && depth < MAX_SCRIPT_DEPTH {
-                    pack_named_files(&disk, files, missing, depth + 1);
+                    pack_named_files(&disk, &at, files, missing, depth + 1);
                 }
             }
             // Only a string that looked like a file: nothing's missing
@@ -589,7 +782,10 @@ fn write_zip(path: &Path, settings: &serde_json::Value, files: &Files) -> Result
     zip.start_file(SETTINGS, options).map_err(|e| e.to_string())?;
     zip.write_all(&json).map_err(|e| e.to_string())?;
     for (at, disk) in &files.entries {
-        let bytes = std::fs::read(disk).map_err(|e| format!("Couldn't read {}: {}", disk.display(), e))?;
+        let bytes = match files.contents.get(at) {
+            Some(bytes) => bytes.clone(),
+            None => std::fs::read(disk).map_err(|e| format!("Couldn't read {}: {}", disk.display(), e))?,
+        };
         zip.start_file(at.as_str(), options).map_err(|e| e.to_string())?;
         zip.write_all(&bytes).map_err(|e| e.to_string())?;
     }
@@ -793,6 +989,116 @@ end
 
         let err = open(&evil).unwrap_err();
         assert!(err.contains("outside its folder"), "{}", err);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A zip of these files
+    fn zipped(to: &Path, entries: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
+        for (at, bytes) in entries {
+            zip.start_file(*at, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn every_sound_comes_along() {
+        let root = temp_dir("sounds");
+        let src = root.join("src");
+        for name in ["launch.mp3", "full.wav", "other.ogg"] {
+            write(&src.join(name), name.as_bytes());
+        }
+        let full = |name: &str| src.join(name).to_string_lossy().into_owned();
+        write(
+            &src.join("main.rhai"),
+            format!("fn on_redeem(params) {{ trust::play_sound(\"{}\"); trust::play_sound(\"{}\"); }}", full("full.wav").replace('\\', "\\\\"), full("gone.wav").replace('\\', "\\\\")).as_bytes(),
+        );
+        let mut config = RedeemConfig::default();
+        config.redeem_type = "custom".into();
+        config.custom_redeem_script = Some(full("main.rhai"));
+        // Pasted with Windows' quotes
+        config.start_sound_path = Some(format!("\"{}\"", full("launch.mp3")));
+        config.extra.insert("sound".into(), serde_json::json!(full("other.ogg")));
+        let out = root.join("S.red");
+        let report = export(&config, &out).unwrap();
+        assert_eq!(report.missing, [full("gone.wav")]);
+        let package = open(&out).unwrap();
+        // The script names its sound as packed, so it finds it on another PC
+        let script = &package.files.iter().find(|(p, _)| p == "main.rhai").unwrap().1;
+        assert!(String::from_utf8_lossy(script).contains("play_sound(\"full.wav\")"), "{}", String::from_utf8_lossy(script));
+
+        std::fs::remove_dir_all(&src).unwrap();
+        let (item, notes) = install_into(&package, "S", &root.join("redeems"), &[]).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let folder = root.join("redeems").join("S");
+        assert_eq!(std::fs::read(folder.join("full.wav")).unwrap(), b"full.wav");
+        assert_eq!(std::fs::read(item.config.extra["sound"].as_str().unwrap()).unwrap(), b"other.ogg");
+        assert_eq!(data_uri_bytes(item.config.start_sound.as_deref().unwrap()).unwrap(), b"launch.mp3");
+
+        // Its files gone, the settings still have the launch sound: a file again
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut left = item.config.clone();
+        left.custom_redeem_script = None;
+        left.extra.clear();
+        left.redeem_type = "reaction".into();
+        let report = export(&left, &out).unwrap();
+        assert!(report.missing.is_empty(), "{:?}", report.missing);
+        let package = open(&out).unwrap();
+        assert_eq!(package.files, [("launch.mp3".to_string(), b"launch.mp3".to_vec())]);
+        assert_eq!(package.settings["startSoundPath"], "launch.mp3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picture_only_in_the_package_is_drawn() {
+        let root = temp_dir("picture");
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(7, 5, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // As packages were before December 2026: the picture a file, nothing
+        // in the settings
+        let f = root.join("Anvil.red");
+        zipped(&f, &[(SETTINGS, br#"{"name":"Anvil","type":"image","action":"drop","imageFilePath":"anvil.png"}"#), ("anvil.png", &png)]);
+        let (item, notes) = install_into(&open(&f).unwrap(), "Anvil", &root.join("redeems"), &[]).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(data_uri_bytes(item.config.image_src.as_deref().unwrap()).unwrap(), png);
+        // Its file gone since: thrown, it still has its picture
+        std::fs::remove_dir_all(root.join("redeems").join("Anvil")).unwrap();
+        let json = crate::studio_app::build_redeem_dispatch_json(&item.filename, &item.config).unwrap();
+        let mut physics = crate::physics::PhysicsEngine::new();
+        physics.next_redeem_id = 990_001;
+        physics.spawn(serde_json::from_str(&json).unwrap(), 1920.0, 1080.0);
+        let id = physics.throwables[0].redeem_id;
+        let pixels = crate::physics::get_or_load_redeem_pixels_internal(id, Some(&physics.redeem_images), Some(&physics.id_to_redeem_key)).unwrap();
+        assert_eq!((pixels.width, pixels.height), (7, 5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zipped_again_or_edited_it_still_opens() {
+        let root = temp_dir("rezipped");
+        let f = root.join("x.red");
+        zipped(&f, &[("Frog/a.mp3", b"a"), ("__MACOSX/Frog/b", b"b"), ("Frog/Redeem.json", b"\xEF\xBB\xBF{\"name\":\"Frog\",\"startSoundPath\":\"a.mp3\"}")]);
+        let package = open(&f).unwrap();
+        assert_eq!(package.files, [("a.mp3".to_string(), b"a".to_vec())]);
+        assert_eq!(package.settings["name"], "Frog");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn importing_says_what_wont_work() {
+        let root = temp_dir("notes");
+        let f = root.join("x.red");
+        zipped(&f, &[
+            (SETTINGS, br#"{"name":"X","type":"custom","customRedeemScript":"bad.rhai","startSoundPath":"C:\\theirs\\boom.mp3"}"#),
+            ("bad.rhai", b"fn on_redeem(params) { let = ; }"),
+        ]);
+        let (item, notes) = install_into(&open(&f).unwrap(), "X", &root.join("redeems"), &[]).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("bad.rhai") && notes[1].contains("boom.mp3"), "{notes:?}");
+        assert_eq!(item.config.name, "X");
         let _ = std::fs::remove_dir_all(&root);
     }
 

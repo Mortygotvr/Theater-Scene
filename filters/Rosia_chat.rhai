@@ -34,7 +34,7 @@ fn defaults() {
         bubble_width: 0, user_bubble_width: 0, bubble_overlap: 3,
         border_color: rgba(120, 120, 142, 1.0),
         border_top: 3, border_right: 3, border_bottom: 3, border_left: 3,
-        shadow: true, emotes: true, user_badges: true, user_images: true,
+        shadow: true, emotes: true, gifs: true, gif_size: 120, user_badges: true, user_images: true,
         clean: false, animation: "magic", expiry: 0, max_messages: 50,
         global_opacity: 1.0,
     }
@@ -147,6 +147,8 @@ fn properties() {
         int_slider("bubble_overlap", "Double bubble overlap", 0, 30, 1),
         toggle("shadow", "Text shadow (8-bit crisp)"),
         toggle("emotes", "Emotes"),
+        toggle("gifs", "GIFs (Twitch)"),
+        int_slider("gif_size", "GIF height", 40, 320, 10),
         toggle("user_badges", "Badges"),
         toggle("user_images", "Avatars"),
         toggle("clean", "Remove moderation-flagged messages"),
@@ -267,6 +269,11 @@ fn style_of(s) {
         badges: s.user_badges,
         images: s.user_images,
         emote_h: (size * 1.75).round(),
+        gifs: s.gifs,
+        gif_h: num(s.gif_size),
+        // The widest a GIF may be: the bubble's inside (less the badges' column, when aligned)
+        gif_w: fmax(40.0, (if num(s.bubble_width) > 0.0 { num(s.bubble_width) } else { ((num(s.width) - 30.0) * 0.85).floor() })
+            - (pad + 4.0) * 2.0 - 4.0 - (if s.layout_mode == "stacked-align" { 96.0 } else { 0.0 })),
         max_w: if num(s.bubble_width) > 0.0 { num(s.bubble_width) } else { ((num(s.width) - 30.0) * 0.85).floor() },
         fixed_w: num(s.bubble_width),
         user_fixed_w: num(s.user_bubble_width),
@@ -387,6 +394,28 @@ fn badges_of(v) {
     list
 }
 
+// A message's parts, with its GIFs in place of the text Twitch gives them:
+// `gifs` is [#{ text, url }, …] in order, from Theater Reader. (Never a tag
+// in the text itself: anyone could type one.)
+fn parts_of(text, gifs) {
+    let parts = [];
+    let rest = text;
+    if type_of(gifs) == "array" {
+        for g in gifs {
+            let words = text_of(field(g, "text"));
+            let url = text_of(field(g, "url"));
+            if words == "" || url == "" { continue; }
+            let at = rest.index_of(words);
+            if at < 0 { continue; }
+            if at > 0 { parts += tokenize(rest.sub_string(0, at)); }
+            parts.push(#{ t: "gif", src: url, name: words });
+            rest = rest.sub_string(at + words.len());
+        }
+    }
+    if rest != "" { parts += tokenize(rest); }
+    parts
+}
+
 fn message_of(ev, now, n) {
     let kind = text_of(ev["type"]);
     if kind != "chat" && kind != "whisper" { return (); }
@@ -405,7 +434,7 @@ fn message_of(ev, now, n) {
         whisper: kind == "whisper",
         badges: badges,
         avatar: first_text([ev["avatar"], field(payload, "avatar")]),
-        parts: tokenize(text),
+        parts: parts_of(text, ev["gifs"]),
         born: now,
         laid: (),
         laid_ok: false,
@@ -896,6 +925,19 @@ fn body_items(m, st) {
     for p in m.parts {
         if p.t == "text" {
             items += word_items(p.s, st.msg_color, st.w_msg, st);
+        } else if p.t == "gif" {
+            let size = if st.gifs { image_size(p.src) } else { [0, 0] };
+            // Still loading: room for a usual one until it's there
+            if none(size) { pending = true; size = [4, 3]; }
+            if num(size[0]) <= 0.0 {
+                // Turned off, or it won't load: its words instead
+                items += word_items(p.name + " ", st.msg_color, st.w_msg, st);
+                continue;
+            }
+            let k = fmin(st.gif_h / num(size[1]), st.gif_w / num(size[0]));
+            let w = (num(size[0]) * k).round();
+            let h = (num(size[1]) * k).round();
+            items.push(icon_item(w + 4.0, h + 10.0, [#{ image: p.src, x: 2.0, y: 5.0, w: w, h: h, radius: 6.0 }]));
         } else if st.emotes {
             let size = image_size(p.src);
             let h = st.emote_h;
@@ -1168,6 +1210,7 @@ fn on_event(ev) {
 fn test_messages() {
     [
         #{ type: "chat", source: "Twitch", username: "RosiaGuard", color: "#FF4081", badges: "[BROADCASTER] [VERIFIED]", message: "Welcome to the Gothic garden, traveler! [twitch_emote:30259]" },
+        #{ type: "chat", source: "Twitch", username: "GifSender", color: "#FF7F50", badges: "[SUB]", message: "Hooray! [Y A Y Yes GIF by Djemilah Birnie]", gifs: [#{ text: "[Y A Y Yes GIF by Djemilah Birnie]", url: "https://media4.giphy.com/media/joSNxeswxuc74Juo8X/giphy.gif?cid=095d7a5dzizsiwgabonagkmigggv8v1spfai91ac3x0dsiy0&ep=v1_gifs_trending&rid=giphy.gif&ct=g" }] },
         #{ type: "chat", source: "Twitch", username: "RetroKnight", color: "#00E676", badges: "[MOD]", message: "Steel armor polished, thorny roses bloomed." },
         #{ type: "chat", source: "YouTube", username: "PixelAdventurer", badges: "[MEMBER]", message: "8-bit dialog box looking pristine! [yt_emoji:yt-smile]" },
         #{ type: "chat", source: "Twitch", username: "ShadowMage", color: "#B19FFB", badges: "[SUB] [OG]", message: "Roses wrapping around the gray border! [twitch_emote:25]" },
@@ -1230,7 +1273,7 @@ fn tick(dt) {
     // Re-layout if pending emote loads or style changed
     for i in 0..this.messages.len() {
         let redo = !this.messages[i].laid_ok
-            || (this.messages[i].pending && now - this.messages[i].laid_at > 0.25 && now - this.messages[i].born < 8.0);
+            || (this.messages[i].pending && now - this.messages[i].laid_at > 0.25 && now - this.messages[i].born < 30.0);
         if redo {
             let laid = layout(this.messages[i], st);
             this.messages[i].pending = laid.pending;

@@ -29,8 +29,8 @@
 //! Theater ships (assets/fonts: Poppins, Inter, Outfit, Roboto Mono, Bebas
 //! Neue, Montserrat) or installed ones; `measure_text` gives a script its
 //! size first. Pictures load in the background — from a file, or the web
-//! (Twitch, Kick, YouTube and the emote sites only) — and `image_size`
-//! says when one is ready.
+//! (Twitch, Kick, YouTube, GIPHY and the emote sites only) — and `image_size`
+//! says when one is ready. Animated ones (GIF, WebP) play by themselves.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -385,6 +385,35 @@ pub struct Picture {
     pub rgba: Vec<u8>,
     /// Space around the text for its shadow: it's drawn this much up and left
     pub pad: u32,
+    /// An animated one's frames (`rgba` is the first); none for a still one
+    pub animation: Option<Animation>,
+}
+
+/// A GIF's or an animated WebP's frames, over and over.
+pub struct Animation {
+    /// Each frame's pixels (premultiplied) and when it ends, in ms from the start
+    frames: Vec<(Vec<u8>, u64)>,
+    started: std::time::Instant,
+    /// When something last asked for it: unused ones are let go
+    used: Mutex<std::time::Instant>,
+}
+
+impl Animation {
+    fn new(frames: Vec<(Vec<u8>, u64)>) -> Self {
+        let now = std::time::Instant::now();
+        Animation { frames, started: now, used: Mutex::new(now) }
+    }
+
+    /// The frame shown `ms` after the start.
+    fn frame_at(&self, ms: u64) -> usize {
+        let total = self.frames.last().map_or(1, |f| f.1).max(1);
+        let ms = ms % total;
+        self.frames.partition_point(|f| f.1 <= ms).min(self.frames.len().saturating_sub(1))
+    }
+
+    fn frame_now(&self) -> usize {
+        self.frame_at(self.started.elapsed().as_millis() as u64)
+    }
 }
 
 /// Room around text for its shadow (1 px down and right, 2 px blur).
@@ -429,7 +458,7 @@ pub fn rasterize(key: &TextKey) -> Picture {
         rgba[i * 4 + 2] = (b * 255.0).round() as u8;
         rgba[i * 4 + 3] = (a * 255.0).round() as u8;
     }
-    Picture { width: w, height: h, rgba, pad }
+    Picture { width: w, height: h, rgba, pad, animation: None }
 }
 
 /// The coverage moved 1 px down and right and blurred (two 3×3 box blurs,
@@ -476,7 +505,7 @@ static FETCH: OnceLock<crossbeam_channel::Sender<(String, Option<PathBuf>)>> = O
 
 /// The web hosts pictures may come from: the chat platforms' image servers
 /// and the emote sites. A script can't have Theater fetch anything else.
-const IMAGE_HOSTS: [&str; 11] = [
+const IMAGE_HOSTS: [&str; 18] = [
     "static-cdn.jtvnw.net",
     "files.kick.com",
     "images.kick.com",
@@ -484,6 +513,14 @@ const IMAGE_HOSTS: [&str; 11] = [
     "yt4.ggpht.com",
     "yt3.googleusercontent.com",
     "lh3.googleusercontent.com",
+    // Twitch's GIFs
+    "media.giphy.com",
+    "media0.giphy.com",
+    "media1.giphy.com",
+    "media2.giphy.com",
+    "media3.giphy.com",
+    "media4.giphy.com",
+    "i.giphy.com",
     // YouTube chat's emojis
     "fonts.gstatic.com",
     "cdn.7tv.app",
@@ -491,12 +528,22 @@ const IMAGE_HOSTS: [&str; 11] = [
     "cdn.frankerfacez.com",
 ];
 
+/// `url`'s host, when it's https (on its usual port).
+fn host_of(url: &str) -> Option<String> {
+    let host = url.strip_prefix("https://")?.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next().unwrap_or(host);
+    (!host.contains(':')).then(|| host.to_ascii_lowercase())
+}
+
 /// Whether Theater may fetch `url` for a script.
 pub fn allowed_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    !host.contains(':') && IMAGE_HOSTS.contains(&host.to_ascii_lowercase().as_str())
+    host_of(url).is_some_and(|host| IMAGE_HOSTS.contains(&host.as_str()))
+}
+
+/// Whether `url` is one of GIPHY's: bigger than emotes, each address made for
+/// one message.
+fn is_giphy(url: &str) -> bool {
+    host_of(url).is_some_and(|host| host.ends_with(".giphy.com"))
 }
 
 /// Where fetched pictures are kept: OBS's folder for plugins' own files
@@ -524,7 +571,12 @@ pub fn image_size(src: &str, base: Option<&Path>) -> Option<(u32, u32)> {
     {
         let images = IMAGES.lock();
         match images.get(&key) {
-            Some(Loading::Ready(p)) => return Some((p.width, p.height)),
+            Some(Loading::Ready(p)) => {
+                if let Some(a) = &p.animation {
+                    *a.used.lock() = std::time::Instant::now();
+                }
+                return Some((p.width, p.height));
+            }
             // It won't come: 0 × 0, so nobody waits for it
             Some(Loading::Failed) => return Some((0, 0)),
             Some(Loading::Pending) => return None,
@@ -547,19 +599,33 @@ fn request(key: String, base: Option<PathBuf>) {
     IMAGES.lock().insert(key.clone(), Loading::Pending);
     let sender = FETCH.get_or_init(|| {
         let (tx, rx) = crossbeam_channel::unbounded::<(String, Option<PathBuf>)>();
-        // One loader, off OBS's threads
-        let _ = std::thread::Builder::new().name("theater-script-images".into()).spawn(move || {
-            for (key, base) in rx {
-                let loaded = load_picture(&key, base.as_deref());
-                if let Err(e) = &loaded {
-                    trust_log(&format!("[Rhai] picture {}: {}", key, e));
+        // Loaders off OBS's threads: a few, so a big GIF doesn't hold up the emotes
+        for _ in 0..3 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name("theater-script-images".into()).spawn(move || {
+                for (key, base) in rx {
+                    let loaded = load_picture(&key, base.as_deref());
+                    if let Err(e) = &loaded {
+                        trust_log(&format!("[Rhai] picture {}: {}", key, e));
+                    }
+                    let mut images = IMAGES.lock();
+                    drop_unused(&mut images);
+                    images.insert(key, loaded.map(|p| Loading::Ready(Arc::new(p))).unwrap_or(Loading::Failed));
                 }
-                IMAGES.lock().insert(key, loaded.map(|p| Loading::Ready(Arc::new(p))).unwrap_or(Loading::Failed));
-            }
-        });
+            });
+        }
         tx
     });
     let _ = sender.send((key, base));
+}
+
+/// Lets go of the animated pictures nothing has drawn or asked about for a
+/// minute (they're megabytes each; one wanted again is loaded again).
+fn drop_unused(images: &mut HashMap<String, Loading>) {
+    images.retain(|_, l| match l {
+        Loading::Ready(p) => p.animation.as_ref().is_none_or(|a| Arc::strong_count(p) > 1 || a.used.lock().elapsed().as_secs() < 60),
+        _ => true,
+    });
 }
 
 fn load_picture(src: &str, base: Option<&Path>) -> Result<Picture, String> {
@@ -571,10 +637,12 @@ fn load_picture(src: &str, base: Option<&Path>) -> Result<Picture, String> {
         if cfg!(test) {
             return Err("no downloads in tests".to_string());
         }
+        let giphy = is_giphy(src);
+        let (seconds, most) = if giphy { ("20", "25000000") } else { ("10", "8000000") };
         let file = cache_dir().join(format!("{:016x}", fnv(src)));
         if !file.is_file() {
             let mut curl = std::process::Command::new("curl");
-            curl.args(["-s", "-f", "-L", "--max-time", "10", "--max-filesize", "8000000", "--proto", "=https", "-o"])
+            curl.args(["-s", "-f", "-L", "-g", "--max-time", seconds, "--max-filesize", most, "--proto", "=https", "-o"])
                 .arg(&file)
                 .arg(src);
             // OBS has no console, so Windows would open one for curl on
@@ -591,15 +659,44 @@ fn load_picture(src: &str, base: Option<&Path>) -> Result<Picture, String> {
                 return Err(format!("download failed ({})", status));
             }
         }
-        std::fs::read(&file).map_err(|e| e.to_string())?
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string());
+        if giphy {
+            // Not kept: its address never comes again
+            let _ = std::fs::remove_file(&file);
+        }
+        bytes?
     } else {
         let path = Path::new(src);
         let path = if path.is_absolute() { path.to_path_buf() } else { base.unwrap_or(Path::new(".")).join(path) };
         std::fs::read(&path).map_err(|e| format!("{}: {}", path.display(), e))?
     };
-    // The first frame of an animated one
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
+    decode(&bytes, MAX_ANIMATION_BYTES)
+}
+
+/// An animated picture's longest side, at most: bigger ones are scaled down.
+const MAX_ANIMATION_SIDE: u32 = 320;
+/// Its frames together, at most: a longer one plays with fewer frames a second.
+const MAX_ANIMATION_BYTES: usize = 32 * 1024 * 1024;
+
+fn decode(bytes: &[u8], most: usize) -> Result<Picture, String> {
+    use image::AnimationDecoder;
+    let animated = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Gif) => image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok().and_then(|d| animation_of(d.into_frames(), most)),
+        Ok(image::ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+            .ok()
+            .filter(|d| d.has_animation())
+            .and_then(|d| animation_of(d.into_frames(), most)),
+        _ => None,
+    };
+    if let Some(picture) = animated {
+        return Ok(picture);
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
     let (width, height) = img.dimensions();
+    Ok(Picture { width, height, rgba: premultiplied(img), pad: 0, animation: None })
+}
+
+fn premultiplied(img: image::RgbaImage) -> Vec<u8> {
     let mut rgba = img.into_raw();
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as u32;
@@ -607,7 +704,55 @@ fn load_picture(src: &str, base: Option<&Path>) -> Result<Picture, String> {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(Picture { width, height, rgba, pad: 0 })
+    rgba
+}
+
+/// The animation `frames` make, or None with fewer than two. One broken
+/// partway plays as far as it goes.
+fn animation_of(frames: image::Frames, most: usize) -> Option<Picture> {
+    let mut kept: Vec<(Vec<u8>, u64)> = Vec::new();
+    let (mut width, mut height) = (0, 0);
+    let mut end = 0u64;
+    // Every `step`th frame is kept: doubled whenever they get too many
+    let mut step = 1;
+    for (i, frame) in frames.map_while(Result::ok).enumerate() {
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = (n / d.max(1)) as u64;
+        // As browsers do: next to no delay means none was given
+        end += if ms <= 10 { 100 } else { ms };
+        if i % step != 0 {
+            // Its time goes to the one before
+            if let Some(last) = kept.last_mut() {
+                last.1 = end;
+            }
+            continue;
+        }
+        let img = frame.into_buffer();
+        let (w, h) = img.dimensions();
+        let long = w.max(h);
+        // (resize weighs transparent pixels' colours in: premultiplied first)
+        let mut rgba = premultiplied(img);
+        if long > MAX_ANIMATION_SIDE {
+            let side = |v: u32| (v * MAX_ANIMATION_SIDE / long).max(1);
+            (width, height) = (side(w), side(h));
+            let img = image::RgbaImage::from_raw(w, h, rgba)?;
+            rgba = image::imageops::resize(&img, width, height, image::imageops::FilterType::Triangle).into_raw();
+        } else {
+            (width, height) = (w, h);
+        }
+        kept.push((rgba, end));
+        if kept.len() > 2 && kept.iter().map(|f| f.0.len()).sum::<usize>() > most {
+            // Each pair becomes its first, shown for both's time
+            let ends: Vec<u64> = kept.iter().map(|f| f.1).collect();
+            let mut halved = Vec::with_capacity(kept.len() / 2 + 1);
+            for (i, (rgba, _)) in kept.into_iter().enumerate().step_by(2) {
+                halved.push((rgba, ends[(i + 1).min(ends.len() - 1)]));
+            }
+            kept = halved;
+            step *= 2;
+        }
+    }
+    (kept.len() > 1).then(|| Picture { width, height, rgba: kept[0].0.clone(), pad: 0, animation: Some(Animation::new(kept)) })
 }
 
 /// FNV-1a: a stable file name for a URL.
@@ -852,6 +997,7 @@ struct DrawFns {
     get_base_effect: unsafe extern "C" fn(u32) -> P,
     texture_create: unsafe extern "C" fn(u32, u32, u32, u32, *const *const u8, u32) -> P,
     texture_destroy: unsafe extern "C" fn(P),
+    texture_set_image: unsafe extern "C" fn(P, *const u8, u32, bool),
     texrender_create: unsafe extern "C" fn(u32, u32) -> P,
     texrender_reset: unsafe extern "C" fn(P),
     texrender_begin: unsafe extern "C" fn(P, u32, u32) -> bool,
@@ -890,6 +1036,7 @@ fn draw_fns() -> Option<&'static DrawFns> {
             get_base_effect: sym(c"obs_get_base_effect")?,
             texture_create: sym(c"gs_texture_create")?,
             texture_destroy: sym(c"gs_texture_destroy")?,
+            texture_set_image: sym(c"gs_texture_set_image")?,
             texrender_create: sym(c"gs_texrender_create")?,
             texrender_reset: sym(c"gs_texrender_reset")?,
             texrender_begin: sym(c"gs_texrender_begin")?,
@@ -916,6 +1063,7 @@ fn draw_fns() -> Option<&'static DrawFns> {
 }
 
 const GS_RGBA: u32 = 3;
+const GS_DYNAMIC: u32 = 1 << 1;
 const GS_BLEND_ONE: u32 = 1;
 const GS_BLEND_INVSRCALPHA: u32 = 5;
 const GS_CLEAR_COLOR: u32 = 1;
@@ -927,6 +1075,8 @@ struct Gpu {
     height: u32,
     pad: u32,
     used: u64,
+    /// An animated picture, and the frame in the texture
+    animated: Option<(Arc<Picture>, usize)>,
 }
 
 /// The graphics thread's own: the effect, and textures of text and pictures
@@ -947,8 +1097,8 @@ const KEEP_FRAMES: u64 = 3600;
 
 unsafe fn texture_of(fns: &DrawFns, pic: &Picture) -> Gpu {
     let data = [pic.rgba.as_ptr()];
-    let texture = unsafe { (fns.texture_create)(pic.width, pic.height, GS_RGBA, 1, data.as_ptr(), 0) };
-    Gpu { texture: texture as usize, width: pic.width, height: pic.height, pad: pic.pad, used: 0 }
+    let texture = unsafe { (fns.texture_create)(pic.width, pic.height, GS_RGBA, 1, data.as_ptr(), if pic.animation.is_some() { GS_DYNAMIC } else { 0 }) };
+    Gpu { texture: texture as usize, width: pic.width, height: pic.height, pad: pic.pad, used: 0, animated: None }
 }
 
 unsafe fn set_param(fns: &DrawFns, effect: P, name: &CStr, bytes: &[u8]) {
@@ -1145,7 +1295,8 @@ unsafe fn draw_list(fns: &DrawFns, effect: P, gpu: &mut GpuCache, cmds: &[Cmd], 
                             let _ = image_size(src, None);
                             continue;
                         };
-                        let tex = texture_of(fns, &pic);
+                        let mut tex = texture_of(fns, &pic);
+                        tex.animated = pic.animation.is_some().then_some((pic, 0));
                         gpu.images.insert(src.clone(), tex);
                     }
                     let Some(t) = gpu.images.get_mut(src) else { continue };
@@ -1154,6 +1305,16 @@ unsafe fn draw_list(fns: &DrawFns, effect: P, gpu: &mut GpuCache, cmds: &[Cmd], 
                         continue;
                     }
                     let texture = t.texture;
+                    // An animated one: its frame now, when it isn't the one there
+                    if let Some((pic, shown)) = &mut t.animated
+                        && let Some(a) = &pic.animation
+                    {
+                        let now = a.frame_now();
+                        if now != *shown {
+                            (fns.texture_set_image)(texture as P, a.frames[now].0.as_ptr(), pic.width * 4, false);
+                            *shown = now;
+                        }
+                    }
                     set_param(fns, effect, c"size", &floats(&[*w, *h]));
                     set_param(fns, effect, c"radius", &floats(&[*radius]));
                     set_param(fns, effect, c"opacity", &floats(&[alpha * fade]));
@@ -1322,6 +1483,71 @@ mod tests {
         assert!(!allowed_url("https://user@evil.example/static-cdn.jtvnw.net"));
         assert!(!allowed_url("https://static-cdn.jtvnw.net:8080/x.png"), "no other ports");
         assert!(!allowed_url("file:///C:/secret.png"));
+    }
+
+    #[test]
+    fn twitchs_gifs_are_fetched() {
+        assert!(allowed_url("https://media4.giphy.com/media/joSNxeswxuc74Juo8X/giphy.gif?cid=1&ct=g"));
+        assert!(!allowed_url("https://giphy.com.evil.example/x.gif") && !allowed_url("https://evil.giphy.com/x.gif"));
+        assert!(is_giphy("https://media4.giphy.com/a.gif") && !is_giphy("https://static-cdn.jtvnw.net/a"));
+    }
+
+    /// A GIF of `n` plain frames, each brighter than the last, `delay` ms each
+    fn gif(n: u8, side: u32, delay: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for i in 0..n {
+            let img = image::RgbaImage::from_pixel(side, side / 2, image::Rgba([i * 20, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(delay, 1))).unwrap();
+        }
+        drop(encoder);
+        bytes
+    }
+
+    #[test]
+    fn a_gif_plays() {
+        let pic = decode(&gif(4, 40, 50), MAX_ANIMATION_BYTES).unwrap();
+        assert_eq!((pic.width, pic.height), (40, 20));
+        let a = pic.animation.as_ref().expect("animated");
+        assert_eq!(a.frames.iter().map(|f| f.1).collect::<Vec<_>>(), [50, 100, 150, 200]);
+        assert_eq!([0, 49, 50, 199, 200, 255].map(|ms| a.frame_at(ms)), [0, 0, 1, 3, 0, 1], "over and over");
+        assert!(a.frames[3].0[0] > a.frames[1].0[0] && a.frames.iter().all(|f| f.0.len() == 40 * 20 * 4));
+
+        // One frame: a still picture. No delay: a browser's 100 ms
+        assert!(decode(&gif(1, 40, 50), MAX_ANIMATION_BYTES).unwrap().animation.is_none());
+        assert_eq!(decode(&gif(2, 40, 0), MAX_ANIMATION_BYTES).unwrap().animation.unwrap().frames[1].1, 200);
+    }
+
+    #[test]
+    fn a_big_gif_is_made_smaller() {
+        let pic = decode(&gif(2, 640, 50), MAX_ANIMATION_BYTES).unwrap();
+        assert_eq!((pic.width, pic.height), (320, 160));
+        // Room for four frames: fewer kept, as long as before
+        let a = decode(&gif(11, 40, 50), 40 * 20 * 4 * 4).unwrap().animation.unwrap();
+        assert!(a.frames.len() <= 4 && a.frames.len() > 1, "{}", a.frames.len());
+        assert_eq!(a.frames.last().unwrap().1, 550);
+        assert!(a.frames.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    #[test]
+    fn unused_animations_are_let_go() {
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(90));
+        let Some(long_ago) = long_ago else { return };
+        let make = |old: bool| {
+            let p = decode(&gif(2, 8, 50), MAX_ANIMATION_BYTES).unwrap();
+            if old {
+                *p.animation.as_ref().unwrap().used.lock() = long_ago;
+            }
+            Arc::new(p)
+        };
+        let drawn = make(true);
+        let mut images = HashMap::from([
+            ("old".to_string(), Loading::Ready(make(true))),
+            ("new".to_string(), Loading::Ready(make(false))),
+            ("drawn".to_string(), Loading::Ready(drawn.clone())),
+        ]);
+        drop_unused(&mut images);
+        assert!(!images.contains_key("old") && images.contains_key("new") && images.contains_key("drawn"));
     }
 
     #[test]

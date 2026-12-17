@@ -284,6 +284,15 @@ mod tests {
             assert!(bite.is(Kind::Reaction));
             assert!(bite.reaction_settings.iter().any(|(k, _)| k == "bite_size"));
         }
+        if let Some(look) = find("eight_bit") {
+            assert!(look.is(Kind::Filter) && look.problem.is_none(), "{:?}", look.problem);
+            assert_eq!(look.filter_id.as_deref(), Some("theater_eight_bit_filter"));
+        }
+        if let Some(hit) = find("eight_bit_hit") {
+            assert!(hit.is(Kind::Reaction) && !hit.is(Kind::Filter) && hit.problem.is_none(), "{:?}", hit.problem);
+            let names: Vec<&str> = hit.reaction_settings.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(names, ["bone", "pixel_size", "palette", "dither", "fade_share"]);
+        }
         let fixes: Vec<&ScriptEntry> = catalog.entries.iter().filter(|e| e.name == "transparency_fix").collect();
         if fixes.len() == 2 {
             assert!(fixes.iter().all(|e| e.is(Kind::Filter) && e.filter_id.as_deref() == Some("theater_transparency_fix_filter")));

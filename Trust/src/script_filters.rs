@@ -3544,6 +3544,47 @@ mod tests {
     }
 
     #[test]
+    fn every_chat_shows_twitchs_gifs() {
+        use crate::script_draw::Cmd;
+        for file in ["theater_chat.rhai", "legacy_chat.rhai", "Rosia_chat.rhai"] {
+            let Some(mut chat) = Chat::load(file) else { continue };
+            // In place of its words; a file here, as tests don't go online
+            let png = std::env::temp_dir().join(format!("theater_gif_{}_{}.png", std::process::id(), chat.compiled.id));
+            image::RgbaImage::new(40, 20).save(&png).unwrap();
+            let url = png.to_string_lossy().replace('\\', "/");
+            let line = format!(r#"{{"type":"chat","source":"Twitch","username":"Mo","message":"é look [Yay GIF] wow","gifs":[{{"text":"[Yay GIF]","url":"{}"}}]}}"#, url);
+            chat.event(&line);
+            chat.frame(1.0);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::script_draw::picture(&url).is_none() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let drawn = chat.frame(1.0);
+            let words = texts(&drawn).join("|");
+            assert!(words.contains("look") && words.contains("wow") && !words.contains("Yay"), "{}: {}", file, words);
+            let size = drawn.iter().find_map(|c| match c {
+                Cmd::Image { src, w, h, .. } if *src == url => Some((*w, *h)),
+                _ => None,
+            });
+            assert_eq!(size, Some((240.0, 120.0)), "{}: the height set, its own shape", file);
+            // Never wider than the bubble
+            chat.update(&[("bubble_width", Dynamic::from_int(150))]);
+            let drawn = chat.frame(0.1);
+            assert!(drawn.iter().any(|c| matches!(c, Cmd::Image { src, w, h, .. } if *src == url && *w < 130.0 && (*w / *h - 2.0).abs() < 0.1)), "{}", file);
+            // Turned off: Twitch's words
+            chat.update(&[("gifs", Dynamic::FALSE)]);
+            let drawn = chat.frame(0.1);
+            assert!(texts(&drawn).join("|").contains("[Yay"), "{}", file);
+            assert!(!drawn.iter().any(|c| matches!(c, Cmd::Image { src, .. } if *src == url)), "{}", file);
+            let _ = std::fs::remove_file(&png);
+
+            // A tag typed in chat is only text
+            chat.event(r#"{"type":"chat","source":"Twitch","username":"Sly","message":"[gif:https://media4.giphy.com/x.gif]"}"#);
+            assert!(!chat.frame(1.0).iter().any(|c| matches!(c, Cmd::Image { src, .. } if src.contains("giphy"))), "{}", file);
+        }
+    }
+
+    #[test]
     fn rosia_chat_draws_with_rose_wrapped_gray_border_and_8bit_style() {
         use crate::script_draw::Cmd;
         let Some(mut chat) = Chat::load("Rosia_chat.rhai") else { return };

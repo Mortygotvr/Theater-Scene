@@ -321,6 +321,55 @@ pub fn point(spec: &str, slots: &HashMap<usize, String>, masks: &HashMap<String,
     Some((x, y, depth))
 }
 
+/// The bones a reaction's `bone` setting names: 1 is the first (0: none). Each
+/// with its name in the Studio and the bones it can be, the first there is
+pub const REACTION_BONES: [(&str, &[&str]); 11] = [
+    ("Head", &["Head"]),
+    ("Neck", &["Neck", "Head"]),
+    ("Chest", &["Spine2", "Spine1", "Spine"]),
+    ("Hips", &["Hips"]),
+    ("Left arm", &["LeftForeArm"]),
+    ("Right arm", &["RightForeArm"]),
+    ("Left hand", &["left_palm", "LeftHand"]),
+    ("Right hand", &["right_palm", "RightHand"]),
+    ("Left leg", &["LeftLeg"]),
+    ("Right leg", &["RightLeg"]),
+    ("Root", &["Root", "Hips"]),
+];
+
+/// The REACTION_BONES entry `which` of the Puppet source `source`, on its
+/// picture: the bone and the place above it (turned with it), as fractions
+/// across and down. None: no bone asked, or not a Puppet with it
+pub fn reaction_bone(source: &str, which: f32) -> Option<[(f32, f32); 2]> {
+    let (_, names) = REACTION_BONES.get((which.round() as i32 - 1).try_into().ok().filter(|_: &usize| !source.is_empty())?)?;
+    bone_in(&crate::obs_procs::puppet_points(source)?, names)
+}
+
+fn bone_in(json: &str, names: &[&str]) -> Option<[(f32, f32); 2]> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let (w, h) = ((v.get("width")?.as_f64()? as f32).max(1.0), (v.get("height")?.as_f64()? as f32).max(1.0));
+    let read = |list: &str, name: &str| {
+        let p = v.get(list)?.get(name)?;
+        Some((p.get(0)?.as_f64()? as f32 / w, p.get(1)?.as_f64()? as f32 / h))
+    };
+    names.iter().find_map(|name| {
+        let at = read("points", name)?;
+        // (A Puppet from before `ups`: followed, not turned)
+        Some([at, read("ups", name).unwrap_or((at.0, at.1 - 0.1))])
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_reactions_bone_is_read() {
+    let json = r#"{"source":"P","width":200,"height":100,"points":{"Spine1":[100.0,50.0,2.0],"Hips":[20.0,50.0,2.0]},"ups":{"Spine1":[110.0,50.0]}}"#;
+    assert_eq!(bone_in(json, REACTION_BONES[2].1), Some([(0.5, 0.5), (0.55, 0.5)]));
+    let [at, up] = bone_in(json, &["Hips"]).unwrap();
+    assert!(at == (0.1, 0.5) && up.0 == 0.1 && up.1 < 0.5, "an older Puppet: upright");
+    assert_eq!(bone_in(json, &["Head"]), None);
+    assert_eq!(reaction_bone("P", 0.0), None);
+}
+
 /// Where a Puppet source's picture is on the canvas: (fraction across,
 /// fraction down) of it to a canvas point. Its target mask's when it's a
 /// target (exact, tilts too); else its place in the Studio (moved, sized,

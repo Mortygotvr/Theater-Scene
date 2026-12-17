@@ -222,7 +222,8 @@ pub fn texture(name: &str) -> String {
 /// when it exists, else relative to your redeems, your data, then what ships
 /// with Theater.
 pub fn find_file(raw: &str) -> Option<PathBuf> {
-    let raw = raw.trim();
+    // (Windows' "Copy as path" puts quotes around it)
+    let raw = raw.trim().trim_matches('"').trim();
     if raw.is_empty() || raw.starts_with("data:") {
         return None;
     }

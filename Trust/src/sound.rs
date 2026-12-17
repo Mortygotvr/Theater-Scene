@@ -353,8 +353,23 @@ pub(crate) mod decoder {
         let channels = reader.ident_hdr.audio_channels as u16;
         let rate = reader.ident_hdr.audio_sample_rate;
         let mut data = Vec::new();
-        while let Some(samples) = reader.read_dec_packet_itl().map_err(|e| failed(format!("Ogg Vorbis: {e}")))? {
-            data.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        // A packet that doesn't decode is skipped, as other players do: the
+        // rest of the sound plays
+        let mut skipped = None;
+        loop {
+            match reader.read_dec_packet_itl() {
+                Ok(Some(samples)) => data.extend(samples.iter().flat_map(|s| s.to_le_bytes())),
+                Ok(None) => break,
+                Err(e @ lewton::VorbisError::BadAudio(_)) => skipped = Some(e),
+                // The file itself stops reading there: what came before plays
+                Err(e) => {
+                    skipped = Some(e);
+                    break;
+                }
+            }
+        }
+        if let (true, Some(e)) = (data.is_empty(), skipped) {
+            return Err(failed(format!("Ogg Vorbis: {e}")));
         }
         Ok(Pcm { channels, rate, bits: 16, data })
     }

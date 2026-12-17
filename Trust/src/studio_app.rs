@@ -357,8 +357,21 @@ fn guess_mime_type_from_path(path: &std::path::Path) -> &'static str {
         "ogg" => "audio/ogg",
         "wav" => "audio/wav",
         "mp3" => "audio/mp3",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
         _ => "application/octet-stream",
     }
+}
+
+/// The file extension of a sound's data URI (guess_mime_type_from_path's
+/// types; mp3 when it doesn't say).
+pub fn sound_extension(uri: &str) -> &'static str {
+    let head = uri.split(";base64,").next().filter(|h| h.len() < 64).unwrap_or("");
+    [("audio/ogg", "ogg"), ("audio/wav", "wav"), ("audio/aac", "aac"), ("audio/flac", "flac"), ("audio/mp4", "m4a")]
+        .into_iter()
+        .find(|(mime, _)| head.contains(mime))
+        .map_or("mp3", |(_, ext)| ext)
 }
 
 impl Default for RedeemConfig {
@@ -1120,12 +1133,15 @@ pub fn resolve_script_path(raw: &str) -> String {
 pub fn encode_file_path_to_data_uri(path: &std::path::Path) -> Option<String> {
     if path.is_file() {
         if let Ok(bytes) = std::fs::read(path) {
-            let mime = guess_mime_type_from_path(path);
-            let b64 = format!("data:{};base64,{}", mime, base64::prelude::BASE64_STANDARD.encode(&bytes));
-            return Some(b64);
+            return Some(bytes_to_data_uri(path, &bytes));
         }
     }
     None
+}
+
+/// `bytes` as a data URI, its type from the name `path`.
+pub fn bytes_to_data_uri(path: &std::path::Path, bytes: &[u8]) -> String {
+    format!("data:{};base64,{}", guess_mime_type_from_path(path), base64::prelude::BASE64_STANDARD.encode(bytes))
 }
 
 pub fn resolve_and_encode_asset(raw_path: &str) -> Option<String> {
@@ -3537,7 +3553,7 @@ impl StudioApp {
         while let Ok(event) = self.package_rx.try_recv() {
             match event {
                 PackageEvent::Exported { file, result } => {
-                    self.redeem_editor_status = match result {
+                    let status = match result {
                         Ok(report) if report.missing.is_empty() => {
                             format!("Exported {} ({} files)", file.display(), report.files)
                         }
@@ -3549,11 +3565,13 @@ impl StudioApp {
                         ),
                         Err(e) => format!("Export failed: {}", e),
                     };
+                    crate::obs_source::trust_log(&format!("[Export] {status}"));
+                    self.redeem_editor_status = status;
                 }
                 PackageEvent::Opened { file, result } => match result {
                     Ok(package) if package.threats.is_empty() => self.install_redeem_package(&file, &package),
                     Ok(package) => self.pending_import = Some((file, package)),
-                    Err(e) => self.redeem_editor_status = format!("Import failed: {}", e),
+                    Err(e) => self.import_failed(&file, &e),
                 },
             }
         }
@@ -3651,8 +3669,14 @@ impl StudioApp {
                 self.redeems_list.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
                 self.selected_redeem_index = self.redeems_list.iter().position(|r| r.filename == filename);
             }
-            Err(e) => self.redeem_editor_status = format!("Import failed: {}", e),
+            Err(e) => self.import_failed(file, &e),
         }
+    }
+
+    /// Says why a package wasn't imported, in the log too: what a tester can send.
+    fn import_failed(&mut self, file: &std::path::Path, why: &str) {
+        crate::obs_source::trust_log(&format!("[Import] ⚠️ {} not imported: {}", file.display(), why));
+        self.redeem_editor_status = format!("Import failed: {}", why);
     }
 }
 
@@ -7045,8 +7069,9 @@ impl StudioApp {
                                                     ).changed() {
                                                         item.config.image_file_path = Some(path_str.clone());
                                                         item.is_dirty = true;
-                                                        if let Some(b64) = resolve_and_encode_asset(&path_str) {
-                                                            item.config.image_src = Some(b64);
+                                                        // Cleared, or not a file: the picture from before goes too
+                                                        item.config.image_src = resolve_and_encode_asset(&path_str);
+                                                        if item.config.image_src.is_some() {
                                                             self.redeem_editor_status = format!("Loaded image: {}", path_str);
                                                         }
                                                     }
@@ -7090,8 +7115,9 @@ impl StudioApp {
                                             ).changed() {
                                                 item.config.start_sound_path = Some(path_str.clone());
                                                 item.is_dirty = true;
-                                                if let Some(b64) = resolve_and_encode_asset(&path_str) {
-                                                    item.config.start_sound = Some(b64);
+                                                // Cleared, or not a file: the sound from before goes too
+                                                item.config.start_sound = resolve_and_encode_asset(&path_str);
+                                                if item.config.start_sound.is_some() {
                                                     self.redeem_editor_status = format!("Loaded launch audio: {}", path_str);
                                                 }
                                             }
@@ -7110,7 +7136,15 @@ impl StudioApp {
                                                 });
                                             }
 
-                                            let snd_candidate = item.config.start_sound_path.as_deref().or(item.config.start_sound.as_deref());
+                                            if item.config.start_sound.as_deref().is_some_and(|s| !s.is_empty())
+                                                && ui.button("✖").on_hover_text("No launch audio").clicked()
+                                            {
+                                                item.config.start_sound = None;
+                                                item.config.start_sound_path = None;
+                                                item.is_dirty = true;
+                                            }
+
+                                            let snd_candidate = item.config.start_sound_path.as_deref().filter(|s| !s.is_empty()).or(item.config.start_sound.as_deref());
                                             if let Some(s) = snd_candidate {
                                                 if !s.is_empty() && ui.button("▶ Preview").on_hover_text("Preview launch audio playback").clicked() {
                                                     crate::play_sound_str(s);
@@ -7132,8 +7166,8 @@ impl StudioApp {
                                                 ).changed() {
                                                     item.config.collision_sound_path = Some(path_str.clone());
                                                     item.is_dirty = true;
-                                                    if let Some(b64) = resolve_and_encode_asset(&path_str) {
-                                                        item.config.collision_sound = Some(b64);
+                                                    item.config.collision_sound = resolve_and_encode_asset(&path_str);
+                                                    if item.config.collision_sound.is_some() {
                                                         self.redeem_editor_status = format!("Loaded impact audio: {}", path_str);
                                                     }
                                                 }
@@ -7373,6 +7407,20 @@ impl StudioApp {
                                                                     continue;
                                                                 }
                                                                 let mut val = item.config.get_custom_script_param(name, *default_val);
+                                                                // The Puppet bone it follows: a list
+                                                                if name == "bone" {
+                                                                    let bones = &crate::puppet_parts::REACTION_BONES;
+                                                                    let label = |v: f32| (v.round() as usize).checked_sub(1).and_then(|i| bones.get(i)).map_or("None (the target's middle)", |b| b.0);
+                                                                    egui::ComboBox::from_id_salt("reaction_bone").selected_text(label(val)).show_ui(ui, |ui| {
+                                                                        for v in 0..=bones.len() {
+                                                                            if ui.selectable_label(val.round() as usize == v, label(v as f32)).clicked() {
+                                                                                item.config.set_custom_script_param(name, v as f32);
+                                                                                item.is_dirty = true;
+                                                                            }
+                                                                        }
+                                                                    }).response.on_hover_text("🦴 The Puppet bone it follows: it moves and turns with it");
+                                                                    continue;
+                                                                }
                                                                 let range = if *default_val > 0.0 { 0.0..=(*default_val * 4.0).max(1.0) } else { -2.0..=2.0 };
                                                                 if ui.add(egui::Slider::new(&mut val, range).text(name)).changed() {
                                                                     item.config.set_custom_script_param(name, val);

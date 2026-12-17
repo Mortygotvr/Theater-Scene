@@ -180,6 +180,9 @@ fn log(script: &Path, text: &str) {
 fn engine(run: Arc<Running>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(MAX_OPERATIONS);
+    // Rhai's own limits are half these in a debug build: a script compiles
+    // in both or in neither
+    engine.set_max_expr_depths(64, 32);
     let script = run.script.clone();
     engine.on_print(move |text| log(&script, text));
     let script = run.script.clone();

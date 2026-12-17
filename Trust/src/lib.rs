@@ -966,8 +966,11 @@ pub fn play_audio_base64_str(input: &str, _volume: f32) -> bool {
     };
 
     let tmp_dir = std::env::temp_dir();
-    let ext = if input.contains("audio/ogg") { "ogg" } else if input.contains("audio/wav") { "wav" } else { "mp3" };
-    let tmp_path = tmp_dir.join(format!("theater_snd_{}.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(), ext));
+    let ext = crate::studio_app::sound_extension(input);
+    // Numbered: two sounds in the same millisecond don't share a file
+    static SOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!("theater_snd_{}_{}.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(), n, ext));
     
     if std::fs::write(&tmp_path, &bytes).is_err() {
         return false;

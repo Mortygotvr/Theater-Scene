@@ -2876,7 +2876,12 @@ unsafe extern "C" fn rust_render_scene_item_cb(
 
             // The shader reactions one after the other, each on the last one's picture
             let mut reacted_tex: *mut c_void = std::ptr::null_mut();
-            let hits_of = |r: &crate::state::ActiveReaction| ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), (src.roll, src.pitch, src.yaw), avatar_content);
+            let hits_of = |r: &crate::state::ActiveReaction| {
+                let rotation = (src.roll, src.pitch, src.yaw);
+                // The Puppet bone it follows (its `bone` setting)
+                let bone = reaction_setting(r, "bone").and_then(|which| crate::puppet_parts::reaction_bone(name.as_ref(), which));
+                ReactionShaderHits::new(r, (w, h), (pad_x, pad_y), rotation, avatar_content).with_bone(bone, rotation)
+            };
             if using_shader_capture {
                 let mut tex = captured_tex;
                 for (step, (reaction, effect)) in shader_steps.iter().enumerate() {
@@ -4214,6 +4219,10 @@ struct ReactionShaderHits {
     /// The avatar on the capture: its middle (u, v) and its size against its
     /// source's (the larger side; 1 when it fills it)
     avatar: (f32, f32, f32),
+    /// The Puppet bone it follows on the capture (u, v) and how it's turned
+    /// on it (radians, clockwise, 0 as the avatar stands); its middle,
+    /// upright, when it follows none
+    bone: (f32, f32, f32),
     view_px: (f32, f32),
     target_px: (f32, f32),
 }
@@ -4226,11 +4235,7 @@ impl ReactionShaderHits {
     fn new(reaction: &crate::state::ActiveReaction, size: (f32, f32), pad: (f32, f32), rotation: (f32, f32, f32), content: Option<[f32; 4]>) -> Self {
         let (w, h) = size;
         let view_px = ((w * pad.0).max(1.0), (h * pad.1).max(1.0));
-        let (roll, pitch, yaw) = rotation;
-        let on_capture = |x: f32, y: f32| {
-            let (px, py) = crate::tracker::project_3d_canvas((x - 0.5) * w, (y - 0.5) * h, 0.0, 0.0, roll, pitch, yaw);
-            (0.5 + px / view_px.0, 0.5 + py / view_px.1)
-        };
+        let on_capture = |x: f32, y: f32| Self::on_capture((x, y), size, view_px, rotation);
         let hits = reaction
             .hits
             .iter()
@@ -4246,8 +4251,32 @@ impl ReactionShaderHits {
             }
             None => (0.5, 0.5, 1.0),
         };
-        Self { hits, avatar, view_px, target_px: (w, h) }
+        Self { hits, avatar, bone: (0.5, 0.5, 0.0), view_px, target_px: (w, h) }
     }
+
+    /// The point (x, y) of the target's own frame on its capture
+    fn on_capture((x, y): (f32, f32), (w, h): (f32, f32), view_px: (f32, f32), (roll, pitch, yaw): (f32, f32, f32)) -> (f32, f32) {
+        let (px, py) = crate::tracker::project_3d_canvas((x - 0.5) * w, (y - 0.5) * h, 0.0, 0.0, roll, pitch, yaw);
+        (0.5 + px / view_px.0, 0.5 + py / view_px.1)
+    }
+
+    /// Following `bone` (puppet_parts::reaction_bone: it, and the place above it)
+    fn with_bone(mut self, bone: Option<[(f32, f32); 2]>, rotation: (f32, f32, f32)) -> Self {
+        if let Some(bone) = bone {
+            let [(u, v), (up_u, up_v)] = bone.map(|p| Self::on_capture(p, self.target_px, self.view_px, rotation));
+            let (dx, dy) = ((up_u - u) * self.view_px.0, (up_v - v) * self.view_px.1);
+            self.bone = (u, v, dx.atan2(-dy));
+        }
+        self
+    }
+}
+
+/// A Custom reaction's setting `name`: the redeem's own, else its script's
+/// default; None when the script hasn't it
+fn reaction_setting(reaction: &crate::state::ActiveReaction, name: &str) -> Option<f32> {
+    let defaults = REACTION_CUSTOM_DEFAULTS.lock();
+    let (_, default) = defaults.as_ref()?.get(&reaction.kind)?.iter().find(|(n, _)| n == name)?;
+    Some(reaction.custom_params.iter().find(|(n, _)| n == name).map_or(*default, |(_, v)| *v))
 }
 
 /// Draws a captured avatar texture through its compiled reaction shader,
@@ -4256,7 +4285,10 @@ impl ReactionShaderHits {
 /// A Custom script's shader also gets, if it declares them: `duration` (s),
 /// `uniform float4 hits[N]` (each hit's x, y and age — see ReactionShaderHits
 /// — oldest first) with `hit_count` of them used, `view_width`/`view_height`
-/// and `target_width`/`target_height` (canvas pixels).
+/// and `target_width`/`target_height` (canvas pixels). With a setting named
+/// `bone` (a list in the Studio: puppet_parts::REACTION_BONES, 0 none), it
+/// follows that bone of a Puppet: `bone_x`/`bone_y` (uv) and `bone_angle`
+/// (radians, clockwise); the target's middle, upright, without one.
 unsafe fn draw_reaction_shader(
     fns: &ObsGraphicsFns,
     effect: *mut c_void,
@@ -4328,6 +4360,9 @@ unsafe fn draw_reaction_shader(
             set(b"avatar_x\0", hits.avatar.0);
             set(b"avatar_y\0", hits.avatar.1);
             set(b"avatar_scale\0", hits.avatar.2);
+            set(b"bone_x\0", hits.bone.0);
+            set(b"bone_y\0", hits.bone.1);
+            set(b"bone_angle\0", hits.bone.2);
             // Where it was hit and how big things are (see ReactionShaderHits)
             set(b"duration\0", duration_s);
             set(b"view_width\0", hits.view_px.0);
@@ -8019,6 +8054,16 @@ mod tests {
         // A normal avatar (no box known), padded: its middle, full size
         let h = ReactionShaderHits::new(&reaction, (400.0, 600.0), (2.5, 2.5), (0.0, 0.0, 0.0), None);
         assert_eq!(h.avatar, (0.5, 0.5, 1.0));
+        // Following no bone: the middle, upright
+        assert_eq!(h.bone, (0.5, 0.5, 0.0));
+        // A bone upright, then leaning a quarter turn clockwise (its up to the right)
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let at = |up, roll| ReactionShaderHits::new(&reaction, (400.0, 600.0), (2.0, 2.0), (roll, 0.0, 0.0), None).with_bone(Some([(0.5, 0.25), up]), (roll, 0.0, 0.0)).bone;
+        let (u, v, a) = at((0.5, 0.2), 0.0);
+        assert!((u - 0.5).abs() < 1e-4 && (v - 0.375).abs() < 1e-4 && a.abs() < 1e-4, "{u} {v} {a}");
+        assert!((at((0.6, 0.25), 0.0).2 - quarter).abs() < 1e-4);
+        // The source itself turned: the bone turns with it
+        assert!((at((0.5, 0.2), 90.0).2.abs() - quarter).abs() < 1e-3);
     }
 
     #[test]
