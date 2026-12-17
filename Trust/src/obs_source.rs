@@ -1711,6 +1711,8 @@ pub struct ObsSceneItemSummary {
     pub roll: f32,
     /// OBS scene item id (unique within its scene, kept across restarts); 0 if unavailable
     pub item_id: i64,
+    /// Its source has a size (width/height aren't a stand-in)
+    pub has_size: bool,
 }
 
 /// Studio name for each scene item: its source's name — or, when the same
@@ -1881,6 +1883,7 @@ unsafe extern "C" fn enum_items_collector_cb(
                             y: pos.y,
                             width: w,
                             height: h,
+                            has_size: raw_w > 0.0 && raw_h > 0.0,
                             roll: rot,
                             item_id: fns.obs_sceneitem_get_id.map(|get| get(item)).unwrap_or(0),
                         });
@@ -1903,12 +1906,55 @@ pub fn sort_studio_sources_in_good_order() {
     });
 }
 
+/// The scene whose items `studio_sources` holds (see follow_scene).
+static SOURCES_SCENE: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+/// One reader of a scene at a time (the Studio's thread, the video one).
+static SOURCES_SYNC: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The Studio's sources follow OBS's scene with the Studio closed too: until
+/// they were those of a scene, its targets had no hitbox and no mask, so its
+/// redeems hit nothing before the Studio was opened.
+fn follow_scene() {
+    let scene = crate::state::get_state().studio_scene_name.read().clone();
+    // (Being read by the Studio's thread: looked at again next frame)
+    if scene.is_empty() || SOURCES_SYNC.is_locked() {
+        return;
+    }
+    {
+        let mut last = SOURCES_SCENE.lock();
+        if *last == scene {
+            return;
+        }
+        // Once per scene, even when it can't be read
+        *last = scene.clone();
+    }
+    sync_studio_sources_for_scene(&scene);
+}
+
+/// What is saved of `name` for `scene`, then (when there's nothing) its entry
+/// in another scene, a target one first. By name alone, a source used in
+/// several scenes took the first scene's entry: its target tick was lost.
+fn saved_source_for(
+    scene: &str,
+    name: &str,
+    current: &[crate::StudioSource],
+    disk: &[crate::StudioSource],
+) -> (Option<crate::StudioSource>, Option<crate::StudioSource>) {
+    let named = || current.iter().chain(disk.iter()).filter(|s| s.name == name);
+    if let Some(s) = named().find(|s| s.scene == scene) {
+        return (Some(s.clone()), None);
+    }
+    (None, named().find(|s| s.is_target).or_else(|| named().next()).cloned())
+}
+
 /// Mirrors `scene_name`'s items from OBS into the Studio's sources. It only
 /// reads the scene: it doesn't put a pose back (opening the Studio, or OBS
 /// switching scenes, moved sources to their last pose; picking a scene in
 /// the Studio's dropdown still does, see load_and_apply_last_pose_on_load).
 pub fn sync_studio_sources_for_scene(scene_name: &str) {
     if scene_name.is_empty() { return; }
+    let _one_at_a_time = SOURCES_SYNC.lock();
 
     let fns = match init_scene_fns() {
         Some(f) => f,
@@ -1939,6 +1985,8 @@ pub fn sync_studio_sources_for_scene(scene_name: &str) {
         return;
     }
 
+    // A move still on its way to OBS goes first: its positions are read next
+    process_pending_studio_transforms();
     let mut obs_items: Vec<ObsSceneItemSummary> = Vec::new();
     if let Some(enum_items) = fns.obs_scene_enum_items {
         unsafe {
@@ -1972,6 +2020,7 @@ pub fn sync_studio_sources_for_scene(scene_name: &str) {
     }
 
     let state = crate::state::get_state();
+    *SOURCES_SCENE.lock() = scene_name.to_string();
     let current_saved_sources = state.studio_sources.read().clone();
     let disk_targets = crate::studio_app::read_disk_targets();
 
@@ -1979,15 +2028,23 @@ pub fn sync_studio_sources_for_scene(scene_name: &str) {
     for (idx, item) in obs_items.iter().enumerate() {
         let slot = (idx + 1) as u32;
 
-        let saved_opt = current_saved_sources.iter()
-            .find(|s| s.name == item.name)
-            .cloned()
-            .or_else(|| disk_targets.iter().find(|s| s.name == item.name).cloned());
+        let (saved_opt, elsewhere) = saved_source_for(scene_name, &item.name, &current_saved_sources, &disk_targets);
 
         if let Some(mut s) = saved_opt {
             s.scene = scene_name.to_string();
             s.slot = slot;
             s.is_visible = item.is_visible;
+            // Where OBS has it (with Sync OBS, OBS is right: this runs at
+            // each scene change, and must not move a thing back)
+            if s.match_obs {
+                s.x = item.x;
+                s.y = item.y;
+                s.roll = item.roll;
+                if item.has_size {
+                    s.width = item.width;
+                    s.height = item.height;
+                }
+            }
             new_sources.push(s);
         } else {
             new_sources.push(crate::StudioSource {
@@ -2001,16 +2058,17 @@ pub fn sync_studio_sources_for_scene(scene_name: &str) {
                 roll: item.roll,
                 pitch: 0.0,
                 yaw: 0.0,
-                is_target: false,
+                // Not saved for this scene yet: a target as in the others
+                is_target: elsewhere.as_ref().is_some_and(|s| s.is_target),
                 match_obs: true,
                 is_visible: item.is_visible,
-                file_path: String::new(),
+                file_path: elsewhere.as_ref().map(|s| s.file_path.clone()).unwrap_or_default(),
                 default_x: item.x,
                 default_y: item.y,
                 default_width: item.width,
                 default_height: item.height,
                 default_roll: item.roll,
-                mask_alpha: None,
+                mask_alpha: elsewhere.as_ref().and_then(|s| s.mask_alpha),
             });
         }
     }
@@ -2429,6 +2487,7 @@ unsafe extern "C" fn source_video_tick(_data: *mut c_void, seconds: f32) {
     if crate::state::get_state().studio_sources.read().is_empty() {
         crate::studio_app::load_studio_targets_from_disk();
     }
+    follow_scene();
     crate::studio_app::tick_active_transition_standalone();
     process_pending_studio_transforms();
 }
@@ -6535,6 +6594,10 @@ pub fn setup_frontend_tools_menu() {
         }
         trust_log("[Trust Core] 🎬 MainWindow ready check completed");
 
+unsafe extern "C" fn log_to_desktop_menu_cb(_data: *mut c_void) {
+    crate::log_report::save_and_show();
+}
+
 unsafe extern "C" fn run_tools_menu_registration_on_ui_thread(_param: *mut c_void) {
     let frontend_handle = open_frontend_api();
     if !frontend_handle.is_null() {
@@ -6545,6 +6608,7 @@ unsafe extern "C" fn run_tools_menu_registration_on_ui_thread(_param: *mut c_voi
             let title = CString::new("🎬 Theater Scene Studio").unwrap();
             unsafe {
                 add_tools_item(title.as_ptr(), open_studio_window_menu_cb, std::ptr::null_mut());
+                add_tools_item(c"📝 Theater: Log to Desktop (to send)".as_ptr(), log_to_desktop_menu_cb, std::ptr::null_mut());
             }
             println!("[Trust Core] 🎬 Registered '🎬 Theater Scene Studio' in OBS Tools menu.");
         } else {
@@ -6589,6 +6653,7 @@ unsafe extern "C" fn run_tools_menu_registration_on_ui_thread(_param: *mut c_voi
             (CString::new("Scene Studio Window").unwrap(), open_studio_window_menu_cb as ObsFrontendCb),
             (CString::new("Scene Switching Dock").unwrap(), show_scene_dock_menu_cb as ObsFrontendCb),
             (CString::new("Redeems Dock").unwrap(), show_redeem_dock_menu_cb as ObsFrontendCb),
+            (CString::new("📝 Log to Desktop (to send)").unwrap(), log_to_desktop_menu_cb as ObsFrontendCb),
             // (📡 Chat & Alerts is Theater Reader's, a plugin of its own, in its own group)
         ];
 
@@ -7230,6 +7295,25 @@ mod tests {
         let sets = vec![pose("a", "Pose 1", "Scène"), pose("b", "Pose 2", "Scène"), pose("c", "Pose 3", "Scène")];
         assert!(scene_dock_poses(&sets, "Streaming").is_empty());
         assert_eq!(scene_dock_poses(&sets, "Scène").len(), 3);
+    }
+
+    #[test]
+    fn a_scene_takes_its_own_target_tick_not_another_scenes() {
+        let src = |scene: &str, is_target: bool| crate::StudioSource {
+            scene: scene.to_string(), name: "Puppet".to_string(), slot: 1,
+            x: 0.0, y: 0.0, width: 10.0, height: 10.0, roll: 0.0, pitch: 0.0, yaw: 0.0,
+            is_target, match_obs: true, is_visible: true, file_path: String::new(),
+            default_x: 0.0, default_y: 0.0, default_width: 10.0, default_height: 10.0, default_roll: 0.0,
+            mask_alpha: None,
+        };
+        // The same source in two scenes, ticked in the second one saved
+        let disk = [src("Chat", false), src("Game", true)];
+        assert!(saved_source_for("Game", "Puppet", &[], &disk).0.unwrap().is_target);
+        // The sources held are still the previous scene's
+        assert!(saved_source_for("Game", "Puppet", &[src("Chat", false)], &disk).0.unwrap().is_target);
+        // A scene with nothing saved: a target as elsewhere
+        let (own, other) = saved_source_for("New", "Puppet", &[], &disk);
+        assert!(own.is_none() && other.unwrap().is_target);
     }
 
     #[test]

@@ -3187,8 +3187,8 @@ pub fn read_disk_targets() -> Vec<crate::StudioSource> {
     let mut loaded_sources = Vec::new();
     let mut loaded_sets = Vec::new();
     for path in &paths {
-        if let Ok(file) = std::fs::File::open(path) {
-            if let Ok(serde_json::Value::Array(arr)) = serde_json::from_reader(file) {
+        if let Ok(file) = std::fs::read(path) {
+            if let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(&file) {
                 for item in arr {
                     // Studio settings: only ever held the render delay, which is
                     // gone (the combined render is always shown the same frame)
@@ -3989,6 +3989,14 @@ impl eframe::App for StudioApp {
                 ).on_hover_text("Theater's own settings: target masks, Rhai filter folders").clicked() {
                     self.active_tab = StudioActiveTab::Settings;
                 }
+                // Here, at the left: the bar's end is cut off in a small window
+                if ui
+                    .button("📝 Log to Desktop")
+                    .on_hover_text("Something doesn't work? Makes \"Theater Log.txt\" on your Desktop, one file to send: Theater's and OBS's last log lines, without your Windows user name or any web address's keys")
+                    .clicked()
+                {
+                    crate::log_report::save_and_show();
+                }
                 ui.separator();
 
                 let mut current_scene = state.studio_scene_name.read().clone();
@@ -4075,21 +4083,6 @@ impl eframe::App for StudioApp {
                     }
                 }
                 ui.separator();
-
-                if ui
-                    .button("📝 Log to Desktop")
-                    .on_hover_text("Something doesn't work? Makes \"Theater Log.txt\" on your Desktop, one file to send: Theater's and OBS's last log lines, without your Windows user name or any web address's keys")
-                    .clicked()
-                {
-                    std::thread::spawn(|| {
-                        let msg = match crate::log_report::save_to_desktop() {
-                            Ok(_) => format!("📝 \"{}\" is on your Desktop, ready to send", crate::log_report::FILE_NAME),
-                            Err(e) => format!("⚠️ The log wasn't saved: {e}"),
-                        };
-                        crate::obs_source::trust_log(&format!("[Log] {msg}"));
-                        show_trigger_status(msg);
-                    });
-                }
 
                 if ui.button("❌ Close Window").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -5582,8 +5575,8 @@ pub fn save_targets_to_disk(sources: &[crate::StudioSource]) -> usize {
     let path_buf = crate::paths::file("theater_targets.json");
     let path = path_buf.to_str().unwrap_or("theater_targets.json");
     let mut existing_data = Vec::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_reader(file) {
+    if let Ok(file) = std::fs::read(path) {
+        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(&file) {
             existing_data = arr;
         }
     }
@@ -5684,9 +5677,10 @@ pub fn save_targets_to_disk(sources: &[crate::StudioSource]) -> usize {
     }
 
     let count = list.len();
-    let written = std::fs::File::create(path)
+    // In one go (value by value straight to the file, it took 0.3 s)
+    let written = serde_json::to_vec_pretty(&list)
         .map_err(|e| e.to_string())
-        .and_then(|file| serde_json::to_writer_pretty(file, &list).map_err(|e| e.to_string()));
+        .and_then(|data| std::fs::write(path, data).map_err(|e| e.to_string()));
     {
         let sets = SCENE_COORDINATE_SETS.read();
         let mut per_scene: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -7950,6 +7944,60 @@ pub fn build_redeem_dispatch_json(filename: &str, config: &RedeemConfig) -> Opti
     serde_json::to_string(&val).ok()
 }
 
+/// Which item a redeem's `base` source means: the one by that name, or a copy
+/// of it ("Cam #2") when that's the one ticked, or the one shown.
+/// `sources`: (Studio name, a target, visible). None: not shown at all.
+fn pick_copy(base: &str, sources: &[(String, bool, bool)]) -> Option<(String, bool)> {
+    let is_copy = |n: &str| {
+        n.eq_ignore_ascii_case(base)
+            || n.rsplit_once(" #").is_some_and(|(b, i)| b.eq_ignore_ascii_case(base) && i.parse::<u32>().is_ok())
+    };
+    let mut shown: Vec<&(String, bool, bool)> = sources.iter().filter(|(n, _, v)| *v && is_copy(n)).collect();
+    // Ticked ones first, then the source's own name
+    shown.sort_by_key(|(n, t, _)| (!*t, !n.eq_ignore_ascii_case(base)));
+    shown.first().map(|(n, t, _)| (n.clone(), *t))
+}
+
+/// A redeem on a source that's shown but isn't ticked as a target: ticks it,
+/// then plays the redeem once Theater sees it (a few frames). Picking it as
+/// the redeem's target says enough. False: nothing to tick, play it now.
+fn tick_target_then_play(target: &str, val: &serde_json::Value) -> bool {
+    if target.is_empty() || val.get("_target_ticked").is_some() {
+        return false;
+    }
+    let state = get_state();
+    let base = crate::puppet_parts::split(target).0.to_string();
+    let list: Vec<(String, bool, bool)> =
+        state.studio_sources.read().iter().map(|s| (s.name.clone(), s.is_target, s.is_visible)).collect();
+    let Some((name, false)) = pick_copy(&base, &list) else { return false };
+    let sources = {
+        let mut sources = state.studio_sources.write();
+        for s in sources.iter_mut().filter(|s| s.name == name) {
+            s.is_target = true;
+        }
+        sources.clone()
+    };
+    save_targets_to_disk(&sources);
+    crate::obs_source::trust_log(&format!("[Redeem] 🎯 \"{name}\" wasn't ticked as a target: it is now"));
+
+    let mut val = val.clone();
+    val["_target_ticked"] = serde_json::Value::Bool(true);
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let seen = || {
+            let state = get_state();
+            let slots = state.target_slots.read().clone();
+            crate::resolve_target_hitbox(&name, &slots, &state.hitboxes.read()).is_some()
+                && crate::resolve_target_mask(&name, &slots, &state.masks.read()).is_some()
+        };
+        while !seen() && start.elapsed().as_millis() < 1500 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        dispatch_test_redeem_json(&val.to_string());
+    });
+    true
+}
+
 /// The target a redeem (`redeem`: its name) hits: the one it names, or when
 /// the scene has no source by that name (a redeem from someone else, or made
 /// for another scene) the stand-in (stand_in_target). Says so either way.
@@ -7974,7 +8022,19 @@ fn target_here(target: String, redeem: &str) -> String {
         return target;
     }
     if sources.iter().any(|(n, _)| n.eq_ignore_ascii_case(&base)) {
-        let msg = format!("⚠️ {redeem}: its target \"{base}\" isn't seen now (hidden, or not ticked as a target in the Studio)");
+        // The same source twice in the scene: the copy that's a target
+        let copies: Vec<(String, bool, bool)> = sources.iter().map(|(n, seen)| (n.clone(), *seen, *seen)).collect();
+        if let Some((copy, _)) = pick_copy(&base, &copies) {
+            crate::obs_source::trust_log(&format!("[Redeem] {redeem}: \"{base}\" isn't a target seen now, so it's on \"{copy}\""));
+            return crate::puppet_parts::with_part(&copy, crate::puppet_parts::split(&target).1);
+        }
+        let scene = state.studio_scene_name.read().clone();
+        let why = if crate::obs_source::get_throwables_layer_status(&scene) == (true, true) {
+            "it's hidden, or has nothing to see yet"
+        } else {
+            "this scene has no Throwables Layer shown: add it, above the avatar"
+        };
+        let msg = format!("⚠️ {redeem}: its target \"{base}\" isn't seen now ({why})");
         crate::obs_source::trust_log(&format!("[Redeem] {msg}"));
         show_trigger_status(msg);
         return target;
@@ -8037,6 +8097,9 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
     } else {
         target.to_string()
     };
+    if tick_target_then_play(&target_source_name, &val) {
+        return true;
+    }
     let target_source_name = target_here(target_source_name, val.get("name").and_then(|n| n.as_str()).unwrap_or(""));
 
     let (center_x, center_y) = if let (Some(tx), Some(ty)) = (
@@ -8951,6 +9014,21 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
         IS_STUDIO_THREAD_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         IS_STUDIO_WINDOW_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
         STUDIO_SHOW_REQUEST.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_source_placed_twice_gives_the_copy_that_is_a_target() {
+        let s = |n: &str, t: bool, v: bool| (n.to_string(), t, v);
+        // The copy ticked, not the first one
+        let both = [s("Cam", false, true), s("Cam #2", true, true)];
+        assert_eq!(pick_copy("cam", &both), Some(("Cam #2".into(), true)));
+        // The first one hidden: the copy shown, to be ticked
+        let hidden = [s("Cam", true, false), s("Cam #2", false, true)];
+        assert_eq!(pick_copy("Cam", &hidden), Some(("Cam #2".into(), false)));
+        // Nothing ticked: its own name first; another source is no copy
+        let none = [s("Cam #2", false, true), s("Cam", false, true), s("Cam #old", true, true)];
+        assert_eq!(pick_copy("Cam", &none), Some(("Cam".into(), false)));
+        assert_eq!(pick_copy("Cam", &[s("Cam", true, false)]), None);
     }
 
     #[test]

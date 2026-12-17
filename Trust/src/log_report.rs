@@ -1,4 +1,4 @@
-//! "📝 Log to Desktop" (the Studio's status bar): one text file to send when
+//! "📝 Log to Desktop" (OBS's Theater Scene menu, the Studio's bar): one text file to send when
 //! something doesn't work. The last of Theater Scene's and Theater Puppet's
 //! logs and OBS's own log of now (its version, the graphics card, shader
 //! errors), without your Windows user name or web addresses' pages and keys.
@@ -16,10 +16,34 @@ const OBS_BYTES: usize = 400_000;
 const ROUTINE_KEPT: usize = 12;
 const ROUTINE: [&str; 2] = ["[Trust Render]", "[Trust DL]"];
 
+/// Makes the file, in the background, then opens its folder with it selected
+/// (OBS's logs folder when it can't be made).
+pub fn save_and_show() {
+    std::thread::spawn(|| {
+        let (msg, show) = match save_to_desktop() {
+            Ok(file) => (format!("📝 \"{FILE_NAME}\" is on your Desktop, ready to send"), file),
+            Err(e) => (format!("⚠️ The log wasn't saved to the Desktop ({e}): send trust_debug.log"), logs_dir().join("trust_debug.log")),
+        };
+        crate::obs_source::trust_log(&format!("[Log] {msg}"));
+        crate::studio_app::show_trigger_status(msg);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", show.display().to_string().replace('/', "\\"))).spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = show;
+    });
+}
+
+fn logs_dir() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("obs-studio").join("logs")
+}
+
 /// Writes the file to the Desktop (over the one from before).
 pub fn save_to_desktop() -> Result<PathBuf, String> {
     let desktop = desktop_dir().ok_or("Windows didn't say where the Desktop is")?;
-    let logs = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("obs-studio").join("logs");
+    let logs = logs_dir();
     let file = desktop.join(FILE_NAME);
     std::fs::write(&file, report(&logs)).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)

@@ -33,14 +33,18 @@ fn with_wildcards(v: &Value, wildcards: &[String]) -> Value {
 /// `clip` played once on `target` if it's a Puppet source, else on every
 /// Puppet. Off the caller's thread (the physics step calls it).
 pub fn play_reaction_animation(clip: &str, target: &str) {
-    let (clip, target) = (clip.to_string(), target.to_string());
+    // (A second copy in the scene, "Puppet #2", is the same Puppet)
+    let (clip, target) = (clip.to_string(), crate::obs_source::studio_key_source_name(target));
     let _ = std::thread::Builder::new().name("puppet-reaction-animation".into()).spawn(move || {
         let ask = |source: &str| {
             let args = json!({ "action": "animation", "mode": "once", "clip": clip, "source": source });
             crate::obs_procs::call_proc_json(PROC, &args.to_string()).and_then(|s| serde_json::from_str::<Value>(&s).ok())
         };
         let is_puppet = !target.is_empty() && puppets().iter().any(|p| p.get("source").and_then(|s| s.as_str()) == Some(target.as_str()));
-        let out = ask(if is_puppet { &target } else { "" });
+        let mut out = ask(if is_puppet { &target } else { "" });
+        if no_animation(out.as_ref(), &clip) && bring_back(&clip) {
+            out = once_loaded(&clip, || ask(if is_puppet { &target } else { "" }));
+        }
         match out {
             None => crate::obs_source::trust_log("[Puppet reaction] ⚠️ Theater Puppet isn't loaded"),
             Some(o) if o.get("ok").and_then(|v| v.as_bool()) == Some(false) => {
@@ -49,6 +53,62 @@ pub fn play_reaction_animation(clip: &str, target: &str) {
             Some(_) => crate::obs_source::trust_log(&format!("[Puppet reaction] 🎬 \"{clip}\" on {}", if is_puppet { target.as_str() } else { "every Puppet" })),
         }
     });
+}
+
+/// Puppet's answer is that it has no animation `clip`
+fn no_animation(answer: Option<&Value>, clip: &str) -> bool {
+    !clip.is_empty() && answer.and_then(|o| o.get("error")).and_then(|e| e.as_str()) == Some(format!("no animation \"{clip}\"").as_str())
+}
+
+/// Asks again until Puppet has read `clip` (a few seconds at most)
+fn once_loaded(clip: &str, ask: impl Fn() -> Option<Value>) -> Option<Value> {
+    let start = std::time::Instant::now();
+    loop {
+        let out = ask();
+        if !no_animation(out.as_ref(), clip) || start.elapsed().as_secs() >= 5 {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// The file of the animation `clip` in `dir` or the folders in it (a DAE's or
+/// a GLB's clip by its file's name)
+fn clip_file(dir: &std::path::Path, clip: &str, deep: u32) -> Option<std::path::PathBuf> {
+    let mut folders = Vec::new();
+    for at in std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
+        if at.is_dir() {
+            folders.push(at);
+        } else if at.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(clip))
+            && at.extension().is_some_and(|e| ["dae", "glb"].iter().any(|k| e.eq_ignore_ascii_case(k)))
+        {
+            return Some(at);
+        }
+    }
+    folders.iter().filter(|_| deep > 0).find_map(|f| clip_file(f, clip, deep - 1))
+}
+
+/// A redeem imported before 0.2.8 had its animation put in Theater Scene's
+/// own folder, which an update empties: its file, still with the redeem, goes
+/// in Puppet's library. True when the library has it (Puppet reads it next).
+fn bring_back(clip: &str) -> bool {
+    let config = crate::paths::config_dir();
+    let library = config.parent().unwrap_or(&config).join("theater-puppet").join("animations");
+    if clip_file(&library, clip, 0).is_some() {
+        return true;
+    }
+    let found = clip_file(&crate::paths::redeems_dir(), clip, 3)
+        .or_else(|| clip_file(&crate::paths::data_dir().join("animations"), clip, 0));
+    let Some(file) = found else { return false };
+    let args = json!({ "action": "anim_add", "path": file.to_string_lossy() });
+    let out = crate::obs_procs::call_proc_json(PROC, &args.to_string()).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let ok = out.as_ref().and_then(|o| o.get("ok")).and_then(|v| v.as_bool()) == Some(true);
+    crate::obs_source::trust_log(&if ok {
+        format!("[Puppet redeem] 🎞 \"{clip}\" put in Puppet's animations, from {}", file.display())
+    } else {
+        format!("[Puppet redeem] ⚠️ \"{clip}\" not added to Puppet: {:?}", out.and_then(|o| o.get("error").cloned()))
+    });
+    ok
 }
 
 /// An animation picked in a dropdown of `names` (and the `specials`: (value,
@@ -139,7 +199,12 @@ pub fn fire(val: &Value, wildcards: &[String]) -> bool {
         }
         Some(out) => {
             let out: Value = serde_json::from_str(&out).unwrap_or(json!({}));
-            if out.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let clip = args.get("clip").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            if no_animation(Some(&out), &clip) && bring_back(&clip) {
+                let ask = move || crate::obs_procs::call_proc_json(PROC, &args.to_string()).and_then(|s| serde_json::from_str(&s).ok());
+                std::thread::spawn(move || once_loaded(&clip, ask));
+                true
+            } else if out.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                 crate::obs_source::trust_log(&format!("[Puppet redeem] ⚠️ {}", out.get("error").and_then(|v| v.as_str()).unwrap_or("failed")));
                 false
             } else {
@@ -918,6 +983,20 @@ mod tests {
         let cmd = json!({ "action": "color", "colors": { "0": "#{1}", "3": "#00ff88", "5": "reset" } });
         let out = command(&cmd, &["ff0000".to_string()]);
         assert_eq!(out["colors"], json!({ "0": "#ff0000", "3": "#00ff88", "5": "reset" }));
+    }
+
+    #[test]
+    fn a_redeems_own_animation_file_is_found() {
+        let dir = std::env::temp_dir().join(format!("theater_clip_{}", std::process::id()));
+        let at = dir.join("Smash (2)").join("animations");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("Knocked Out.dae"), "x").unwrap();
+        std::fs::write(at.join("Other.mp3"), "x").unwrap();
+        assert_eq!(clip_file(&dir, "knocked out", 3), Some(at.join("Knocked Out.dae")));
+        assert_eq!(clip_file(&dir, "Other", 3), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(no_animation(Some(&json!({ "ok": false, "error": "no animation \"A\"" })), "A"));
+        assert!(!no_animation(Some(&json!({ "ok": true })), "A") && !no_animation(None, "A"));
     }
 
     #[test]
