@@ -30,6 +30,7 @@ pub mod render_gate;
 pub mod trigger_builder;
 pub mod supporters;
 pub mod paths;
+pub mod log_report;
 pub mod puppet_parts;
 pub mod puppet_redeem;
 

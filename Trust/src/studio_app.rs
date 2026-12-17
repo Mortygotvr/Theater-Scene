@@ -3945,6 +3945,13 @@ impl eframe::App for StudioApp {
             while let Ok(_) = rx.try_recv() {}
         }
         if let Some(status) = LAST_TRIGGER_STATUS.write().take() {
+            // On the page you're on
+            match self.active_tab {
+                StudioActiveTab::SceneStudio => {}
+                StudioActiveTab::RedeemEditor => self.redeem_editor_status = status.clone(),
+                StudioActiveTab::Scripts => self.scripts.status = status.clone(),
+                StudioActiveTab::Settings => self.settings.status = status.clone(),
+            }
             self.status_msg = status;
             ctx.request_repaint();
         }
@@ -4068,6 +4075,21 @@ impl eframe::App for StudioApp {
                     }
                 }
                 ui.separator();
+
+                if ui
+                    .button("📝 Log to Desktop")
+                    .on_hover_text("Something doesn't work? Makes \"Theater Log.txt\" on your Desktop, one file to send: Theater's and OBS's last log lines, without your Windows user name or any web address's keys")
+                    .clicked()
+                {
+                    std::thread::spawn(|| {
+                        let msg = match crate::log_report::save_to_desktop() {
+                            Ok(_) => format!("📝 \"{}\" is on your Desktop, ready to send", crate::log_report::FILE_NAME),
+                            Err(e) => format!("⚠️ The log wasn't saved: {e}"),
+                        };
+                        crate::obs_source::trust_log(&format!("[Log] {msg}"));
+                        show_trigger_status(msg);
+                    });
+                }
 
                 if ui.button("❌ Close Window").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

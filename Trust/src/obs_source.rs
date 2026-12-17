@@ -5083,6 +5083,42 @@ static METABALL_EFFECT_PATH: std::sync::LazyLock<String> = std::sync::LazyLock::
     crate::studio_app::get_filters_dir().join("metaball.effect").to_string_lossy().into_owned()
 });
 
+/// The liquid's shader as built into this DLL: used when its file is missing
+/// or doesn't compile here
+const METABALL_BUILT_IN: &str = include_str!("../../filters/metaball.effect");
+
+/// The shader file (its time) that failed, with the built-in one too: not
+/// tried again every frame, only once the file changes
+static METABALL_FAILED: parking_lot::Mutex<Option<std::time::SystemTime>> = parking_lot::Mutex::new(None);
+
+/// Compiles an effect; the error is OBS's own text
+unsafe fn compile_effect(fns: &ObsGraphicsFns, source: &str) -> Result<*mut c_void, String> {
+    let create = fns.gs_effect_create.ok_or("this OBS has no gs_effect_create")?;
+    let c_source = std::ffi::CString::new(source).map_err(|e| e.to_string())?;
+    let mut error: *mut c_char = std::ptr::null_mut();
+    let effect = unsafe { create(c_source.as_ptr(), std::ptr::null(), &mut error) };
+    let mut text = String::new();
+    if !error.is_null() {
+        text = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy().trim().to_string();
+        let bfree = obs_symbol(c"bfree");
+        if !bfree.is_null() {
+            let bfree: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(bfree) };
+            unsafe { bfree(error as *mut c_void) };
+        }
+    }
+    if effect.is_null() { Err(if text.is_empty() { "no reason given (see OBS's log)".into() } else { text }) } else { Ok(effect) }
+}
+
+/// What became of the liquid's drawing, in trust_debug.log, when it changes
+fn log_liquid_drawing(outcome: &'static str) {
+    static LAST: parking_lot::Mutex<&str> = parking_lot::Mutex::new("");
+    let mut last = LAST.lock();
+    if *last != outcome {
+        *last = outcome;
+        trust_log(&format!("[Liquid] {outcome}"));
+    }
+}
+
 unsafe fn get_or_create_metaball_effect(fns: &ObsGraphicsFns) -> *mut c_void {
     let path = METABALL_EFFECT_PATH.as_str();
     let mtime = std::fs::metadata(path)
@@ -5096,20 +5132,24 @@ unsafe fn get_or_create_metaball_effect(fns: &ObsGraphicsFns) -> *mut c_void {
             }
         }
     }
-    let Some(create) = fns.gs_effect_create else { return std::ptr::null_mut(); };
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+    if *METABALL_FAILED.lock() == Some(mtime) {
+        return std::ptr::null_mut();
+    }
+    let from_file = std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|source| unsafe { compile_effect(fns, &source) });
+    let compiled = from_file.or_else(|e| {
+        trust_log(&format!("[Liquid] ⚠️ The shader {path} doesn't work here, using the built-in one: {e}"));
+        unsafe { compile_effect(fns, METABALL_BUILT_IN) }
+    });
+    let effect = match compiled {
+        Ok(effect) => effect,
         Err(e) => {
-            eprintln!("[Trust] Could not read metaball shader '{}': {}", path, e);
+            trust_log(&format!("[Liquid] ⚠️ The built-in shader doesn't compile either, so no liquid is drawn: {e}"));
+            *METABALL_FAILED.lock() = Some(mtime);
             return std::ptr::null_mut();
         }
     };
-    let Ok(c_source) = std::ffi::CString::new(source) else { return std::ptr::null_mut(); };
-    let effect = unsafe { create(c_source.as_ptr(), std::ptr::null(), std::ptr::null_mut()) };
-    if effect.is_null() {
-        eprintln!("[Trust] Failed to compile metaball shader ('{}')", path);
-        return std::ptr::null_mut();
-    }
     let mut cache = METABALL_EFFECT.lock();
     if let Some((old_ptr, _)) = cache.take() {
         if old_ptr != 0 {
@@ -5227,6 +5267,7 @@ unsafe fn draw_fluid_metaball(
     }
     let effect = unsafe { get_or_create_metaball_effect(fns) };
     if effect.is_null() {
+        log_liquid_drawing("⚠️ Not drawn: no shader");
         return;
     }
     let (Some(get_param), Some(set_float)) = (fns.gs_effect_get_param_by_name, fns.gs_effect_set_float) else {
@@ -5688,6 +5729,11 @@ unsafe fn render_throwable_layer(fns: &ObsGraphicsFns) {
                 let flow = (vx_sum / n, vy_sum / n);
                 let group_backdrop = if visual.refraction_enabled || visual.texture_path.is_some() { backdrop_tex } else { std::ptr::null_mut() };
                 unsafe { draw_fluid_metaball(fns, field_tex, group_backdrop, canvas_w, canvas_h, (r, g, b, max_alpha), flow, &visual); }
+                if METABALL_EFFECT.lock().is_some() {
+                    log_liquid_drawing("Drawn");
+                }
+            } else {
+                log_liquid_drawing("⚠️ Not drawn: no 16-bit float texture from the graphics card");
             }
         }
     }

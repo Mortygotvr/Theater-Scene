@@ -921,6 +921,8 @@ pub struct SphEngine {
     pub contact_sound_timer: f32,
     /// Whether contact sound has triggered at least once (for first-only mode)
     pub has_played_contact_sound: bool,
+    /// Its pour was written to the log
+    reported: bool,
     /// Total particle impacts on target for this stream
     pub target_contacts: u32,
     /// Total particle impacts on canvas ground for this stream
@@ -970,6 +972,7 @@ impl SphEngine {
             split,
             contact_sound_timer: 0.0,
             has_played_contact_sound: false,
+            reported: false,
             target_contacts: 0,
             ground_contacts: 0,
         }
@@ -1323,6 +1326,22 @@ impl SphEngine {
             let (margin, far) = if held { (2000.0, 2000.0) } else { (150.0, 150.0) };
             p.life > 0.0 && p.size >= 1.0 && p.x > -margin && p.x < canvas_w + margin && p.y < canvas_h + far
         });
+
+        // Once, when the pour ends: where it went (trust_debug.log)
+        if self.elapsed_ms >= self.config.duration_ms && !self.reported {
+            self.reported = true;
+            let seen = self.particles.iter().filter(|p| p.x >= 0.0 && p.x <= canvas_w && p.y >= 0.0 && p.y <= canvas_h).count();
+            let held = self.particles.iter().filter(|p| p.touching).count();
+            crate::obs_source::trust_log(&format!(
+                "[Liquid] Poured {} drops on \"{}\" at ({:.0}, {:.0}) ({}): {} left, {seen} on the {canvas_w:.0} x {canvas_h:.0} canvas, {held} touching something",
+                self.emitted_count,
+                self.target_name,
+                self.target_x,
+                self.target_y,
+                if self.fields[0].is_some() { "its mask found" } else if hb.is_some() { "no mask, its box only" } else { "target not found" },
+                self.particles.len(),
+            ));
+        }
 
         if self.elapsed_ms >= self.config.duration_ms && self.particles.is_empty() {
             self.dead = true;
