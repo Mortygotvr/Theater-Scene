@@ -226,6 +226,38 @@ pub fn font_families() -> Vec<String> {
     families.into_iter().map(|(_, name)| name).collect()
 }
 
+/// font_families for a dock, which can't wait for it: empty until the
+/// installed fonts were looked through, in the background.
+pub fn font_families_soon() -> &'static [String] {
+    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if !BOOK.lock().system_scanned {
+        scan_system_fonts_soon();
+        return &[];
+    }
+    FAMILIES.get_or_init(font_families)
+}
+
+/// The font file (and which font in it) that sets `family` at `weight`, for
+/// egui. None: not known yet, the installed fonts are being looked through;
+/// Some(None): there's no such font, or it can't be read.
+pub fn font_file(family: &str, weight: u16) -> Option<Option<(Vec<u8>, u32)>> {
+    let (path, index) = {
+        let book = BOOK.lock();
+        let Some(file) = book.pick(family, weight) else {
+            if book.system_scanned {
+                return Some(None);
+            }
+            drop(book);
+            scan_system_fonts_soon();
+            return None;
+        };
+        (book.files[file].path.clone(), book.files[file].index)
+    };
+    // Checked here: egui panics on a font it can't read
+    let data = std::fs::read(path).ok().filter(|d| ab_glyph::FontRef::try_from_slice_and_index(d, index).is_ok());
+    Some(data.map(|d| (d, index)))
+}
+
 /// Looks through the installed fonts, once (they can take a moment).
 fn scan_system_fonts() {
     if BOOK.lock().system_scanned {

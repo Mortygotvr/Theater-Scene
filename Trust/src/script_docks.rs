@@ -24,10 +24,15 @@
 //!   numbers stay whole), `text_box(text)` or `text_box(text, hint)` (the
 //!   text; `entered()` is true just after Enter was pressed in it),
 //!   `choice(t, value, [options])` (the option picked), `color(t, colour)`
-//!   (the colour), `progress(fraction)` or `progress(fraction, t)`
+//!   (the colour), `progress(fraction)` or `progress(fraction, t)`,
+//!   `tile(t, small, lit, width)` (clicked: a big button, a small line under
+//!   its name, lit when `lit`; `tile(t, small, lit, width, height)` too, and
+//!   `tile(…, height, #{ color: 0xAARRGGBB, font: "Poppins", size: 15 })`:
+//!   its text is dark or light by the colour; `font_names()` has the fonts
+//!   there are, empty while they're being looked for)
 //! - layout: `row()` … `end()` puts things side by side, `section(title)` …
 //!   `end()` in a part that folds (it returns whether it's open), `width()`
-//!   is the room left, `repaint_after(seconds)` draws it again then (a
+//!   and `height()` are the room left (`height()`: before it scrolls), `repaint_after(seconds)` draws it again then (a
 //!   clock, an animation; otherwise it's drawn when something changes)
 //!
 //! What a dock can have Theater do (OBS's part happens on its UI thread,
@@ -174,6 +179,158 @@ fn argb(color: egui::Color32) -> i64 {
     ((a as i64) << 24) | ((r as i64) << 16) | ((g as i64) << 8) | b as i64
 }
 
+/// How a tile looks: `tile`'s last argument, `#{ color, font, size }`
+struct Look {
+    /// The key's colour; its text is dark or light, whichever reads best
+    color: egui::Color32,
+    /// A font family; "": egui's own
+    font: String,
+    size: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { color: egui::Color32::from_rgb(0x3a, 0x40, 0x52), font: String::new(), size: 15.0 }
+    }
+}
+
+impl Look {
+    fn from_map(map: &Map) -> Look {
+        let mut look = Look::default();
+        if let Some(c) = map.get("color").and_then(|c| c.as_int().ok()).filter(|c| *c != 0) {
+            look.color = color32(c | 0xFF00_0000);
+        }
+        if let Some(font) = map.get("font") {
+            look.font = text(font);
+        }
+        if let Some(size) = map.get("size").and_then(number).filter(|s| *s > 0.0) {
+            look.size = (size as f32).clamp(6.0, 96.0);
+        }
+        look
+    }
+}
+
+/// `a` towards `b`, by `t` (0 to 1)
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    egui::Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// The text colour that reads best on `color`
+fn text_on(color: egui::Color32) -> egui::Color32 {
+    let light = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+    if light > 150.0 { egui::Color32::from_rgb(0x16, 0x18, 0x20) } else { egui::Color32::WHITE }
+}
+
+/// `family` as an egui font, semi-bold when it comes so: egui's own until
+/// it's loaded (the next frame, or once the installed fonts are known), or
+/// when there's none.
+fn font_family(ctx: &egui::Context, family: &str) -> egui::FontFamily {
+    /// Asked for already: its data, or None when there's no such font
+    static LOADED: Mutex<std::collections::BTreeMap<String, Option<Arc<egui::FontData>>>> = Mutex::new(std::collections::BTreeMap::new());
+    let family = family.trim();
+    if family.is_empty() {
+        return egui::FontFamily::Proportional;
+    }
+    let key = format!("theater:{}", family.to_lowercase());
+    let named = egui::FontFamily::Name(key.as_str().into());
+    // (egui panics on a family it doesn't have)
+    let mut fonts = ctx.fonts(|f| f.lock().fonts.definitions().clone());
+    if fonts.families.contains_key(&named) {
+        return named;
+    }
+    let mut loaded = LOADED.lock();
+    if !loaded.contains_key(&key) {
+        let Some(file) = crate::script_draw::font_file(family, 600) else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return egui::FontFamily::Proportional;
+        };
+        let data = file.map(|(data, index)| Arc::new(egui::FontData { index, ..egui::FontData::from_owned(data) }));
+        loaded.insert(key.clone(), data);
+    }
+    if loaded[&key].is_some() {
+        // All of them: several can be asked for in one frame, and the last
+        // set_fonts is the one that counts. Each falls back to egui's own
+        // for what it lacks (emoji…)
+        let usual = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+        for (key, data) in loaded.iter() {
+            let Some(data) = data else { continue };
+            fonts.font_data.insert(key.clone(), data.clone());
+            let chain = std::iter::once(key.clone()).chain(usual.iter().cloned()).collect();
+            fonts.families.insert(egui::FontFamily::Name(key.as_str().into()), chain);
+        }
+        ctx.set_fonts(fonts);
+        ctx.request_repaint();
+    }
+    egui::FontFamily::Proportional
+}
+
+/// A rounded rectangle shaded from `top` to `bottom`
+fn shaded(rect: egui::Rect, radius: f32, top: egui::Color32, bottom: egui::Color32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let color = |y: f32| mix(top, bottom, ((y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0));
+    mesh.colored_vertex(rect.center(), color(rect.center().y));
+    let inner = rect.shrink(radius);
+    const STEPS: u32 = 8;
+    for (corner, start) in [(inner.right_bottom(), 0.0), (inner.left_bottom(), 0.25), (inner.left_top(), 0.5), (inner.right_top(), 0.75)] {
+        for step in 0..=STEPS {
+            let angle = (start + 0.25 * step as f32 / STEPS as f32) * std::f32::consts::TAU;
+            let at = corner + radius * egui::Vec2::angled(angle);
+            mesh.colored_vertex(at, color(at.y));
+        }
+    }
+    let around = mesh.vertices.len() as u32 - 1;
+    for i in 0..around {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % around);
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// A deck's button, a raised key: its name in the middle, a small line under
+/// it. It lights up under the mouse and goes down when pressed; `lit`, it
+/// has a bright edge.
+fn tile(ui: &mut egui::Ui, name: &str, small: &str, lit: bool, width: f32, height: f32, look: &Look) -> bool {
+    use egui::Color32;
+    let (width, height) = (width.max(20.0), height.max(20.0));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let family = font_family(ui.ctx(), &look.font);
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
+    let down = ui.ctx().animate_bool_with_time(response.id.with("down"), response.is_pointer_button_down_on(), 0.05);
+
+    let color = mix(look.color, Color32::WHITE, 0.12 * hover);
+    let ink = text_on(look.color);
+    let deep = if height < 34.0 { 2.0 } else { 3.0 };
+    let radius = (height.min(width) * 0.2).clamp(4.0, 12.0);
+    let base = rect.with_min_y(rect.top() + deep);
+    let face = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(0.0, deep)).translate(egui::vec2(0.0, (deep - 1.0) * down));
+
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(base, radius, mix(look.color, Color32::BLACK, 0.55));
+    painter.add(shaded(face, radius, mix(color, Color32::WHITE, 0.14 * (1.0 - down)), mix(color, Color32::BLACK, 0.16)));
+    // The edge smooths the shading's too
+    let edge = if lit { egui::Stroke::new(2.5, mix(look.color, Color32::WHITE, 0.8)) } else { egui::Stroke::new(1.0, mix(color, Color32::WHITE, 0.22)) };
+    painter.rect_stroke(face, radius, edge, egui::StrokeKind::Inside);
+
+    let line = |text: &str, size: f32, color, rows| {
+        let mut job = egui::text::LayoutJob { halign: egui::Align::Center, ..Default::default() };
+        job.wrap = egui::text::TextWrapping { max_width: width - 12.0, max_rows: rows, ..Default::default() };
+        job.append(text, 0.0, egui::TextFormat::simple(egui::FontId::new(size, family.clone()), color));
+        ui.painter().layout_job(job)
+    };
+    let small = (!small.is_empty()).then(|| line(small, (look.size * 0.7).clamp(9.0, 16.0), ink.gamma_multiply(0.65), 1));
+    let under = small.as_ref().map_or(0.0, |s| s.size().y);
+    // As many lines as the key has room for
+    let rows = ((face.height() - under - 4.0) / (look.size * 1.3)).floor().clamp(1.0, 3.0) as usize;
+    let name = line(name, look.size, ink, rows);
+    let at = egui::pos2(face.center().x, face.center().y - (name.size().y + under) / 2.0);
+    let below = egui::vec2(0.0, name.size().y);
+    painter.galley(at, name, ink);
+    if let Some(small) = small {
+        painter.galley(at + below, small, ink);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 fn text_box(ui: &mut egui::Ui, value: &Dynamic, hint: Option<String>) -> String {
     let mut s = text(value);
     let mut edit = egui::TextEdit::singleline(&mut s);
@@ -225,6 +382,15 @@ fn register_ui(engine: &mut Engine) {
         let width = ui.available_width();
         ui.add(egui::Button::new(text(&t)).min_size(egui::vec2(width, 26.0))).clicked()
     }));
+    engine.register_fn("tile", |ui: &mut DockUi, t: Dynamic, small: Dynamic, lit: bool, width: Dynamic| top(ui, |ui| {
+        tile(ui, &text(&t), &text(&small), lit, number(&width).unwrap_or(120.0) as f32, 52.0, &Look::default())
+    }));
+    engine.register_fn("tile", |ui: &mut DockUi, t: Dynamic, small: Dynamic, lit: bool, width: Dynamic, height: Dynamic| top(ui, |ui| {
+        tile(ui, &text(&t), &text(&small), lit, number(&width).unwrap_or(120.0) as f32, number(&height).unwrap_or(52.0) as f32, &Look::default())
+    }));
+    engine.register_fn("tile", |ui: &mut DockUi, t: Dynamic, small: Dynamic, lit: bool, width: Dynamic, height: Dynamic, look: Map| top(ui, |ui| {
+        tile(ui, &text(&t), &text(&small), lit, number(&width).unwrap_or(120.0) as f32, number(&height).unwrap_or(52.0) as f32, &Look::from_map(&look))
+    }));
     engine.register_fn("selectable", |ui: &mut DockUi, t: Dynamic, selected: bool| top(ui, |ui| {
         ui.selectable_label(selected, text(&t)).clicked()
     }));
@@ -254,7 +420,7 @@ fn register_ui(engine: &mut Engine) {
     engine.register_fn("entered", |ui: &mut DockUi| top(ui, |_| ENTERED.get()));
     engine.register_fn("choice", |ui: &mut DockUi, t: Dynamic, value: Dynamic, options: Array| top(ui, |ui| {
         let mut picked = text(&value);
-        egui::ComboBox::new(ui.next_auto_id(), text(&t)).selected_text(picked.clone()).show_ui(ui, |ui| {
+        egui::ComboBox::new(ui.next_auto_id(), text(&t)).selected_text(picked.clone()).height(360.0).show_ui(ui, |ui| {
             for option in &options {
                 let o = text(option);
                 ui.selectable_value(&mut picked, o.clone(), o);
@@ -318,6 +484,11 @@ fn register_ui(engine: &mut Engine) {
         if close_level() { Ok(()) } else { Err("end() without a row() or section() to end".into()) }
     });
     engine.register_fn("width", |ui: &mut DockUi| top(ui, |ui| ui.available_width() as f64));
+    // (What scrolls has no end of its own: the room is what's seen of it)
+    engine.register_fn("height", |ui: &mut DockUi| top(ui, |ui| {
+        let seen = ui.clip_rect().max.y - ui.visuals().clip_rect_margin;
+        (seen - ui.available_rect_before_wrap().min.y).max(0.0) as f64
+    }));
     engine.register_fn("repaint_after", |ui: &mut DockUi, seconds: Dynamic| top(ui, |_| {
         let s = number(&seconds).unwrap_or(1.0).max(0.02);
         REPAINT_AFTER.set(Some(REPAINT_AFTER.get().map_or(s, |r| r.min(s))));
@@ -402,6 +573,9 @@ fn register_actions(engine: &mut Engine) {
     });
     engine.register_fn("trigger_redeem", |name: &str| trigger_redeem(name));
     engine.register_fn("scenes", scenes);
+    engine.register_fn("font_names", || -> Array {
+        crate::script_draw::font_families_soon().iter().map(|f| f.clone().into()).collect()
+    });
     engine.register_fn("current_scene", current_scene);
     engine.register_fn("switch_scene", |name: &str| crate::obs_source::switch_obs_current_scene(name));
     for (name, action) in [("show_source", "show"), ("hide_source", "hide"), ("toggle_source", "toggle")] {
@@ -691,6 +865,91 @@ mod tests {
         let drawn = frame(&dock, &ctx);
         assert!(drawn.contains("new 2"), "the count it had, the label init() added: {}", drawn);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_grid_of_tiles_fills_the_dock_without_scrolling() {
+        let (dock, path) = make_dock("grid", r#"
+            const ID = "grid"; const KIND = "dock";
+            fn ui(ui) {
+                this.height = ui.height();
+                let h = (ui.height() - 4.0) / 2.0 - 1.0;
+                for r in 0..2 { ui.row(); ui.tile("a", "", false, 100.0, h); ui.tile("b", "", false, 100.0, h); ui.end(); }
+                this.left = ui.height();
+            }
+        "#);
+        frame(&dock, &egui::Context::default());
+        assert_eq!(error(&dock), None);
+        let (height, left) = (value(&dock, "height").as_float().unwrap(), value(&dock, "left").as_float().unwrap());
+        assert!((850.0..=900.0).contains(&height), "{height}");
+        assert!((0.0..8.0).contains(&left), "{left}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_tile_shows_its_name_and_shortcut_and_is_clicked() {
+        let (dock, path) = make_dock("tile", r#"
+            const ID = "tile"; const KIND = "dock";
+            fn ui(ui) { if ui.tile("Doom", "Ctrl + F5", true, 120.0) { this.clicked = true; } }
+        "#);
+        let ctx = egui::Context::default();
+        assert!(frame(&dock, &ctx).contains("Doom|Ctrl + F5"));
+        let pos = egui::pos2(60.0, 30.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)]] {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0)));
+            let _ = ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| dock.draw(ctx));
+        }
+        assert_eq!(value(&dock, "clicked").as_bool(), Ok(true));
+        assert_eq!(error(&dock), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_tile_has_its_colour_and_font() {
+        // Read on any colour
+        assert_eq!(text_on(egui::Color32::from_rgb(0xfa, 0xcc, 0x15)), egui::Color32::from_rgb(0x16, 0x18, 0x20));
+        assert_eq!(text_on(egui::Color32::from_rgb(0x25, 0x63, 0xeb)), egui::Color32::WHITE);
+        let (dock, path) = make_dock("look", r#"
+            const ID = "look"; const KIND = "dock";
+            fn ui(ui) {
+                this.fonts = font_names().len();
+                ui.tile("One", "F5", true, 120.0, 60.0, #{ color: 0xFF2563EB, font: "Poppins", size: 20 });
+                ui.tile("Two 🎬", "", false, 120.0, 60.0, #{ color: 0, font: "Bebas Neue", size: 0 });
+                ui.tile("Three", "", false, 120, 20, #{ font: "No such font at all" });
+            }
+        "#);
+        let ctx = egui::Context::default();
+        let bundled = crate::paths::assets_dir().join("fonts").is_dir();
+        // The fonts asked for in one frame are all there in the next
+        for _ in 0..3 {
+            assert!(frame(&dock, &ctx).contains("One"));
+            assert_eq!(error(&dock), None);
+        }
+        let has = |f: &str| ctx.fonts(|fonts| fonts.families().contains(&egui::FontFamily::Name(f.into())));
+        assert_eq!((has("theater:poppins"), has("theater:bebas neue"), has("theater:no such font at all")), (bundled, bundled, false));
+        // The installed ones, looked for in the background
+        for _ in 0..200 {
+            frame(&dock, &ctx);
+            if value(&dock, "fonts").as_int().unwrap() > 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(value(&dock, "fonts").as_int().unwrap() > 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Every font of this computer in egui: none makes it panic
+    #[test]
+    fn every_installed_font_loads() {
+        let ctx = egui::Context::default();
+        for family in crate::script_draw::font_families() {
+            for _ in 0..2 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let font = egui::FontId::new(15.0, font_family(ctx, &family));
+                    ctx.fonts(|f| f.layout_no_wrap("Doom 🎬 é".into(), font, egui::Color32::WHITE));
+                });
+            }
+        }
     }
 
     #[test]

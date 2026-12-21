@@ -33,6 +33,7 @@ pub mod paths;
 pub mod log_report;
 pub mod puppet_parts;
 pub mod puppet_redeem;
+pub mod source_redeem;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};

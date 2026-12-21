@@ -10,6 +10,10 @@
 //!   then, and passes everything through otherwise (Theater's own pass, the
 //!   items above the layer, a projector, the multiview, another canvas…)
 //!
+//! A source whose Show/Hide transition plays is still drawn in both: an OBS
+//! transition takes its source's picture once a frame, in OBS's copy (the
+//! first), so skipped there, Theater's pass had an empty picture to fade.
+//!
 //! Not while a scene transition plays, nor when the layer isn't a visible
 //! item of the scene itself: OBS draws everything then, as before. The pixel
 //! scan and the redeems only ever use Theater's pass.
@@ -38,6 +42,9 @@ const LAYER_ID: &[u8] = b"theater_throwables_layer";
 static SUPPRESS: AtomicBool = AtomicBool::new(false);
 /// The layer drawing the scene itself
 static THEATER_PASS: AtomicBool = AtomicBool::new(false);
+
+/// The sources whose Show/Hide transition plays in the scene being drawn
+static IN_TRANSITION: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// OBS's obs_source_info, up to video_get_color_space (OBS 31 order)
 #[repr(C)]
@@ -203,6 +210,7 @@ unsafe extern "C" fn scene_gate_render(data: P, _effect: P) {
     let gate = unsafe { &*(data as *const Gate) };
     let Some(f) = fns() else { return };
     if gate.active.load(Ordering::Relaxed) {
+        *IN_TRANSITION.lock() = unsafe { sources_in_transition(f, (f.filter_get_parent)(gate.context)) };
         let before = SUPPRESS.swap(true, Ordering::Relaxed);
         unsafe { (f.skip_video_filter)(gate.context) };
         SUPPRESS.store(before, Ordering::Relaxed);
@@ -213,13 +221,15 @@ unsafe extern "C" fn scene_gate_render(data: P, _effect: P) {
 
 unsafe extern "C" fn source_gate_render(data: P, _effect: P) {
     let gate = unsafe { &*(data as *const Gate) };
+    let Some(f) = fns() else { return };
     if SUPPRESS.load(Ordering::Relaxed) && !THEATER_PASS.load(Ordering::Relaxed) {
         // OBS's copy, under the layer: Theater draws this one
-        return;
+        let source = unsafe { (f.filter_get_parent)(gate.context) } as usize;
+        if !IN_TRANSITION.lock().contains(&source) {
+            return;
+        }
     }
-    if let Some(f) = fns() {
-        unsafe { (f.skip_video_filter)(gate.context) };
-    }
+    unsafe { (f.skip_video_filter)(gate.context) };
 }
 
 /// A scene transition playing (two scenes on screen): OBS draws it all.
@@ -251,6 +261,24 @@ unsafe extern "C" fn find_layer(_scene: P, item: P, param: P) -> bool {
         }
     }
     true
+}
+
+unsafe extern "C" fn collect_in_transition(_scene: P, item: P, param: P) -> bool {
+    let (f, list) = unsafe { &mut *(param as *mut (&Fns, Vec<usize>)) };
+    if crate::item_fx::transition_playing(item) {
+        list.push(unsafe { (f.sceneitem_get_source)(item) } as usize);
+    }
+    true
+}
+
+/// The sources of the scene whose Show/Hide transition is playing.
+unsafe fn sources_in_transition(f: &Fns, scene_source: P) -> Vec<usize> {
+    let mut found: (&Fns, Vec<usize>) = (f, Vec::new());
+    let scene = if scene_source.is_null() { std::ptr::null_mut() } else { unsafe { (f.scene_from_source)(scene_source) } };
+    if !scene.is_null() {
+        unsafe { (f.scene_enum_items)(scene, collect_in_transition, &mut found as *mut (&Fns, Vec<usize>) as P) };
+    }
+    found.1
 }
 
 /// The scene has the Throwables Layer as a visible item of its own.

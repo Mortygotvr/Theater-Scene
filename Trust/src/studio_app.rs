@@ -300,6 +300,13 @@ pub struct RedeemConfig {
     /// The "puppet" type's command for Theater Puppet (puppet_redeem.rs)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub puppet: Option<serde_json::Value>,
+    /// A GLB prefab's: a second Puppet command sent at each of its impact
+    /// frames (hide a GLB with a timer, a shape key…), puppet_redeem.rs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puppet_at_impact: Option<serde_json::Value>,
+    /// The "obs-source" type's: what it sets on a source of OBS (source_redeem.rs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_source: Option<crate::source_redeem::SourceSetting>,
 
     // Local file path caches
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +475,8 @@ impl Default for RedeemConfig {
             })),
             on_impact_lua: None,
             puppet: None,
+            puppet_at_impact: None,
+            obs_source: None,
             image_file_path: None,
             start_sound_path: None,
             collision_sound_path: None,
@@ -2533,7 +2542,7 @@ fn stops_at_once(filter_id: &str, key: &str, target: f64) -> bool {
 /// end). Settings the pose leaves as they were aren't written at all, so a
 /// move never undoes a change made meanwhile in OBS (or by a filter script)
 /// to a setting the pose doesn't change; runtime keys are never written.
-fn filter_settings_step(
+pub(crate) fn filter_settings_step(
     filter_id: &str,
     start: Option<&serde_json::Map<String, serde_json::Value>>,
     target: &serde_json::Map<String, serde_json::Value>,
@@ -2592,7 +2601,7 @@ fn list_value_is(value: Option<&serde_json::Value>, choice: &serde_json::Value) 
 /// Filters window lays them out; (setting, new value) of the one the user
 /// changed. As with the raw settings, showing a value never alters it: no
 /// clamping to a range or snapping to a step until the user edits it.
-fn filter_props_ui(
+pub(crate) fn filter_props_ui(
     ui: &mut egui::Ui,
     filter_name: &str,
     props: &[crate::filter_props::Prop],
@@ -2759,7 +2768,7 @@ fn theatre_360_master(source_name: &str) -> Option<crate::obs_source::SourceFilt
 /// left out. A Theatre 360 Layer's "Remote Master Control" settings show its
 /// Master's current values (the Layer's own copies only catch up when its
 /// Master is picked again in OBS).
-fn studio_filter_list(source_name: &str) -> Vec<crate::obs_source::SourceFilterInfo> {
+pub(crate) fn studio_filter_list(source_name: &str) -> Vec<crate::obs_source::SourceFilterInfo> {
     let mut flts = crate::obs_source::query_source_filters(source_name);
     let mut masters: std::collections::HashMap<String, Option<serde_json::Value>> = std::collections::HashMap::new();
     for flt in &mut flts {
@@ -2783,7 +2792,7 @@ fn studio_filter_list(source_name: &str) -> Vec<crate::obs_source::SourceFilterI
     flts
 }
 
-fn filter_setting_label(key: &str) -> &str {
+pub(crate) fn filter_setting_label(key: &str) -> &str {
     match key {
         "pan" => "🔄 Pan (Yaw):",
         "tilt" => "↕️ Tilt (Pitch):",
@@ -2820,7 +2829,7 @@ fn filter_setting_range(key: &str) -> Option<std::ops::RangeInclusive<f64>> {
 /// as a change, so merely opening a filter here rewrote it in OBS: a Master
 /// pan of 12.5° became 13°, a Layer scale of 0.35 became 0.4, colors above
 /// 5000 were cut to 5000).
-fn filter_setting_widget(ui: &mut egui::Ui, key: &str, value: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn filter_setting_widget(ui: &mut egui::Ui, key: &str, value: &serde_json::Value) -> Option<serde_json::Value> {
     match value {
         serde_json::Value::Number(num) => {
             let whole = num.is_i64() || num.is_u64();
@@ -2864,6 +2873,18 @@ fn write_filter_setting(
         }
     }
     crate::obs_source::update_source_filter_settings(source_name, &flt.name, &one(key, value));
+}
+
+/// write_filter_setting for several of a filter's settings, in one update.
+pub(crate) fn write_filter_settings(
+    source_name: &str,
+    flt: &crate::obs_source::SourceFilterInfo,
+    settings: serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    for (key, value) in settings.iter().filter(|(k, _)| layer_remote_master_key(&flt.id, k).is_some()) {
+        write_filter_setting(source_name, flt, key, value.clone());
+    }
+    crate::obs_source::update_source_filter_settings(source_name, &flt.name, &serde_json::Value::Object(settings).to_string())
 }
 
 pub fn snapshot_all_sources(sources: &[crate::StudioSource]) -> Vec<SourceTransformSnapshot> {
@@ -2957,7 +2978,7 @@ const VOLUME_SLIDER_MIN_DB: f32 = -60.0;
 /// re-snapped to the step grid every frame and reported as changed, and the
 /// dB↔volume round trip never lands exactly on that grid — so the Studio kept
 /// re-applying its stale volume every frame, undoing moves in OBS's own mixer.
-fn volume_slider(db: &mut f32, max_db: f32) -> egui::Slider<'_> {
+pub(crate) fn volume_slider(db: &mut f32, max_db: f32) -> egui::Slider<'_> {
     egui::Slider::new(db, VOLUME_SLIDER_MIN_DB..=max_db)
         .clamping(egui::SliderClamping::Edits)
         .custom_formatter(|v, _| {
@@ -2966,7 +2987,7 @@ fn volume_slider(db: &mut f32, max_db: f32) -> egui::Slider<'_> {
 }
 
 /// OBS mixer volume (linear multiplier, 1.0 = 0 dB) → dB for the Studio's slider.
-fn volume_to_db(volume: f32) -> f32 {
+pub(crate) fn volume_to_db(volume: f32) -> f32 {
     if volume <= 0.0 {
         VOLUME_SLIDER_MIN_DB
     } else {
@@ -2975,7 +2996,7 @@ fn volume_to_db(volume: f32) -> f32 {
 }
 
 /// dB from the Studio's slider → OBS mixer volume (linear multiplier).
-fn db_to_volume(db: f32) -> f32 {
+pub(crate) fn db_to_volume(db: f32) -> f32 {
     if db <= VOLUME_SLIDER_MIN_DB {
         0.0
     } else {
@@ -5919,6 +5940,10 @@ impl StudioApp {
 
                                         // Target Source selector
                                         ui.horizontal(|ui| {
+                                            // (That one picks its source in its own part)
+                                            if item.config.redeem_type == crate::source_redeem::TYPE {
+                                                return;
+                                            }
                                             ui.label("👤 Target:");
                                             let mut current_target = item.config.get_target();
 
@@ -6043,6 +6068,7 @@ impl StudioApp {
                                                 "reaction" => "💥 Reaction Only (No Throwable)",
                                                 "custom" => "📜 Custom Script (Lua or Rhai)",
                                                 "puppet" => "🎭 Puppet (Theater Puppet avatar)",
+                                                crate::source_redeem::TYPE => crate::source_redeem::LABEL,
                                                 _ => "🖼️ Image / Throwable",
                                             };
 
@@ -6118,6 +6144,13 @@ impl StudioApp {
                                                         .clicked()
                                                     {
                                                         item.config.redeem_type = "puppet".to_string();
+                                                        item.is_dirty = true;
+                                                    }
+                                                    if ui.selectable_label(item.config.redeem_type == crate::source_redeem::TYPE, crate::source_redeem::LABEL)
+                                                        .on_hover_text("Sets a source of OBS: shown or hidden, its volume, its filters and their settings.")
+                                                        .clicked()
+                                                    {
+                                                        item.config.redeem_type = crate::source_redeem::TYPE.to_string();
                                                         item.is_dirty = true;
                                                     }
                                                 });
@@ -6772,6 +6805,19 @@ impl StudioApp {
                                                 if crate::puppet_redeem::editor_ui(ui, &mut item.config.puppet) {
                                                     item.is_dirty = true;
                                                 }
+                                                // A GLB prefab: a Puppet command at each of its impact frames too
+                                                if crate::puppet_redeem::is_prefab(item.config.puppet.as_ref()) && crate::puppet_redeem::at_impact_ui(ui, &mut item.config.puppet_at_impact) {
+                                                    item.is_dirty = true;
+                                                }
+                                            });
+                                    }
+                                    crate::source_redeem::TYPE => {
+                                        egui::CollapsingHeader::new("🎛 OBS SOURCE")
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                if crate::source_redeem::editor_ui(ui, &mut item.config.obs_source) {
+                                                    item.is_dirty = true;
+                                                }
                                             });
                                     }
                                     "custom" => {
@@ -7213,6 +7259,10 @@ impl StudioApp {
                                         }
 
                                         ui.add_space(4.0);
+                                        // (Setting a source hits nothing: no shake)
+                                        if item.config.redeem_type == crate::source_redeem::TYPE {
+                                            return;
+                                        }
                                         let mut shake = item.config.get_shake_enabled();
                                         if ui.checkbox(&mut shake, "📳 Screen Shake").changed() {
                                             item.config.set_shake_enabled(shake); item.is_dirty = true;
@@ -7269,6 +7319,8 @@ impl StudioApp {
                                 ui.add_space(8.0);
 
                                 // 4. Avatar Impact Reactions
+                                // (Nor a reaction)
+                                if item.config.redeem_type != crate::source_redeem::TYPE {
                                 egui::CollapsingHeader::new("💥 IMPACT REACTIONS")
                                     .default_open(true)
                                     .show(ui, |ui| {
@@ -7493,6 +7545,8 @@ impl StudioApp {
                                             item.is_dirty = true;
                                         }
                                     });
+
+                                }
 
                                 ui.add_space(8.0);
 
@@ -8077,6 +8131,14 @@ pub fn dispatch_test_redeem_json(json_str: &str) -> bool {
         .unwrap_or_default();
 
     let rtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("image");
+    if rtype == crate::source_redeem::TYPE {
+        // Its source is its own setting: no target to look for (or tick)
+        let sound = ["start_sound", "startSound", "start_sound_path", "startSoundPath", "sound"].iter().find_map(|k| val.get(k)?.as_str().filter(|s| !s.is_empty()));
+        if let Some(sound) = sound {
+            crate::play_sound_str(sound);
+        }
+        return crate::source_redeem::fire(&val);
+    }
     let target_raw = val.get("target").and_then(|v| v.as_str()).unwrap_or("");
     let target_resolved = crate::physics::resolve_wildcards(target_raw, &wildcards);
     let target = target_resolved.trim();

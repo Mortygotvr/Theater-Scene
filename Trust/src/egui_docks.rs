@@ -196,6 +196,12 @@ pub fn menu_ready(add_action: TrustUiAddMenuActionFn) {
     add_menu_entries();
 }
 
+/// Theater Scene's own first, then each plugin's (in a stable sort, a
+/// plugin's docks stay before its windows)
+fn by_plugin(a: &Option<Owner>, b: &Option<Owner>) -> std::cmp::Ordering {
+    a.as_ref().map(|o| &o.id).cmp(&b.as_ref().map(|o| &o.id))
+}
+
 /// An entry in Theater's menu for each dock that has none yet: it shows the
 /// dock (brought back if it was closed).
 fn add_menu_entries() {
@@ -213,6 +219,8 @@ fn add_menu_entries() {
             entries.push((window.owner.clone(), format!("{}\u{2026}", window.title), open_window_menu_cb, i));
         }
     }
+    // Each plugin's together: an item goes at the menu's end, wherever its part is
+    entries.sort_by(|a, b| by_plugin(&a.0, &b.0));
     // Another plugin's: in its own part of the menu (started once)
     type StartGroup = unsafe extern "C" fn(*const std::ffi::c_char) -> bool;
     type AddItem = unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, Callback, *mut c_void) -> bool;
@@ -242,6 +250,15 @@ fn add_menu_entries() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_plugins_menu_entries_are_together() {
+        let of = |id: &str| Some(Owner { id: id.into(), icon: String::new() });
+        // As they're found: the docks, then the windows
+        let mut entries = [(of("puppet"), "Profiles"), (of("buttons"), "Buttons"), (None, "Deck"), (of("buttons"), "Buttons Configuration"), (of("puppet"), "Puppet Configuration")];
+        entries.sort_by(|a, b| by_plugin(&a.0, &b.0));
+        assert_eq!(entries.map(|e| e.1), ["Deck", "Buttons", "Buttons Configuration", "Profiles", "Puppet Configuration"]);
+    }
 
     #[test]
     fn another_plugins_script_goes_in_its_part_of_the_menu() {

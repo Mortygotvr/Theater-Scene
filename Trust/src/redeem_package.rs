@@ -31,7 +31,7 @@ const ANIMATIONS: &str = "animations";
 const ANIMATIONS_FIELD: &str = "theaterAnimations";
 /// Settings whose text isn't looked through for files: names, and Puppet's
 /// own (its GLB is handled apart)
-const NOT_FILES: &[&str] = &["name", "target", "triggers", "wildcards", "puppet", ANIMATIONS_FIELD];
+const NOT_FILES: &[&str] = &["name", "target", "triggers", "wildcards", "puppet", "obsSource", ANIMATIONS_FIELD];
 /// The files a full path in a script or a setting may bring along: pictures,
 /// sounds and models, nothing that could be someone's documents
 const MEDIA: &[&str] = &["mp3", "wav", "ogg", "flac", "aac", "m4a", "png", "jpg", "jpeg", "webp", "gif", "glb"];

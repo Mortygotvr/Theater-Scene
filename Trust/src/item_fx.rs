@@ -26,6 +26,9 @@ struct Fns {
     get_transition: unsafe extern "C" fn(*mut c_void, bool) -> *mut c_void,
     set_transition: unsafe extern "C" fn(*mut c_void, bool, *mut c_void),
     set_transition_duration: unsafe extern "C" fn(*mut c_void, bool, u32),
+    get_transition_duration: unsafe extern "C" fn(*mut c_void, bool) -> u32,
+    source_get_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    source_get_name: unsafe extern "C" fn(*const c_void) -> *const c_char,
     transition_get_time: unsafe extern "C" fn(*mut c_void) -> f32,
     enum_transition_types: unsafe extern "C" fn(usize, *mut *const c_char) -> bool,
     get_source_output_flags: unsafe extern "C" fn(*const c_char) -> u32,
@@ -60,6 +63,9 @@ fn fns() -> Option<&'static Fns> {
             get_transition: sym(c"obs_sceneitem_get_transition")?,
             set_transition: sym(c"obs_sceneitem_set_transition")?,
             set_transition_duration: sym(c"obs_sceneitem_set_transition_duration")?,
+            get_transition_duration: sym(c"obs_sceneitem_get_transition_duration")?,
+            source_get_ref: sym(c"obs_source_get_ref")?,
+            source_get_name: sym(c"obs_source_get_name")?,
             transition_get_time: sym(c"obs_transition_get_time")?,
             enum_transition_types: sym(c"obs_enum_transition_types")?,
             get_source_output_flags: sym(c"obs_get_source_output_flags")?,
@@ -259,6 +265,15 @@ impl Draw {
 /// OBS's visibility of each item in the last frame, to see it change.
 static LAST_VISIBLE: LazyLock<parking_lot::Mutex<HashMap<usize, bool>>> = LazyLock::new(Default::default);
 
+/// `item`'s OBS Show/Hide transition is playing.
+pub fn transition_playing(item: *mut c_void) -> bool {
+    let Some(f) = fns() else { return false };
+    unsafe {
+        let transition = (f.get_transition)(item, (f.sceneitem_visible)(item));
+        !transition.is_null() && (f.transition_get_time)(transition) < 1.0
+    }
+}
+
 /// Decides how to draw `item` (whose source is `source`): OBS's visibility,
 /// plus a hide transition/effect still playing, plus a show transition in
 /// place of the source.
@@ -349,10 +364,87 @@ pub fn luma_wipes_json() -> Vec<serde_json::Value> {
 
 // ─── Setting visibility ──────────────────────────────────────────────────────
 
+/// Whether `source_name` is shown in `scene_name`. UI thread.
+pub fn is_visible(scene_name: &str, source_name: &str) -> Result<bool, String> {
+    let f = fns().ok_or("OBS functions unavailable")?;
+    let (scene_c, source_c) = (cstring(scene_name), cstring(source_name));
+    unsafe {
+        let scene_source = (f.get_source_by_name)(scene_c.as_ptr());
+        if scene_source.is_null() {
+            return Err(format!("scene '{scene_name}' not found"));
+        }
+        let scene = (f.scene_from_source)(scene_source);
+        let item = if scene.is_null() { std::ptr::null_mut() } else { (f.scene_find_source_recursive)(scene, source_c.as_ptr()) };
+        let visible = (!item.is_null()).then(|| (f.sceneitem_visible)(item));
+        (f.source_release)(scene_source);
+        visible.ok_or(format!("'{source_name}' isn't in scene '{scene_name}'"))
+    }
+}
+
+/// What Theater's transitions on items are called
+const OURS: &CStr = c"Theater visibility";
+
+/// Items' own Show/Hide transitions while Theater's plays in their place:
+/// (scene, source, showing) → the transition (a reference; 0: none), its duration
+type Borrowed = HashMap<(String, String, bool), (usize, u32)>;
+static BORROWED: LazyLock<parking_lot::Mutex<Borrowed>> = LazyLock::new(Default::default);
+
+/// Keeps `item`'s own transition for `show`, once: not one of Theater's (a
+/// second change while the first plays, or left on it by an older version).
+fn borrow_transition(f: &Fns, item: *mut c_void, scene: &str, source: &str, show: bool) {
+    let mut borrowed = BORROWED.lock();
+    borrowed.entry((scene.to_string(), source.to_string(), show)).or_insert_with(|| unsafe {
+        let own = (f.get_transition)(item, show);
+        let ours = !own.is_null() && string((f.source_get_name)(own)) == OURS.to_string_lossy();
+        if own.is_null() || ours { (0, 0) } else { ((f.source_get_ref)(own) as usize, (f.get_transition_duration)(item, show)) }
+    });
+}
+
+/// Puts the item's own transition back in place of `playing` (0: none), unless
+/// another took its place since.
+fn give_back_transition(scene: &str, source: &str, show: bool, playing: usize) {
+    let Some(f) = fns() else { return };
+    let (scene_c, source_c) = (cstring(scene), cstring(source));
+    unsafe {
+        let scene_source = (f.get_source_by_name)(scene_c.as_ptr());
+        let inside = if scene_source.is_null() { std::ptr::null_mut() } else { (f.scene_from_source)(scene_source) };
+        let item = if inside.is_null() { std::ptr::null_mut() } else { (f.scene_find_source_recursive)(inside, source_c.as_ptr()) };
+        if item.is_null() || (f.get_transition)(item, show) as usize == playing {
+            if let Some((own, duration)) = BORROWED.lock().remove(&(scene.to_string(), source.to_string(), show)) {
+                if !item.is_null() {
+                    // The item keeps its own reference
+                    (f.set_transition)(item, show, own as *mut c_void);
+                    if own != 0 {
+                        (f.set_transition_duration)(item, show, duration);
+                    }
+                }
+                if own != 0 {
+                    (f.source_release)(own as *mut c_void);
+                }
+            }
+        } else {
+            // Another of Theater's plays now, and gives it back after; one
+            // picked in OBS meanwhile stays
+            let now = (f.get_transition)(item, show);
+            if now.is_null() || string((f.source_get_name)(now)) != OURS.to_string_lossy() {
+                if let Some((own, _)) = BORROWED.lock().remove(&(scene.to_string(), source.to_string(), show)) {
+                    if own != 0 {
+                        (f.source_release)(own as *mut c_void);
+                    }
+                }
+            }
+        }
+        if !scene_source.is_null() {
+            (f.source_release)(scene_source);
+        }
+    }
+}
+
 /// Shows, hides or toggles `source_name` in `scene_name` with `transition`:
 /// "" or "obs:cut_transition" (instant), "obs:<type id>" with `settings` (that
 /// transition's OBS settings, JSON), or "theater:<effect>". An OBS transition
-/// becomes the item's Show/Hide transition, as if set in OBS. UI thread.
+/// is the item's Show/Hide transition while it plays; then the item has its
+/// own back (OBS saves them with the scene). UI thread.
 pub fn set_visibility(
     scene_name: &str,
     source_name: &str,
@@ -392,6 +484,8 @@ pub fn set_visibility(
         }
 
         let duration_ms = duration_ms.max(1);
+        // The item's own transition, to put back after
+        borrow_transition(f, item, scene_name, source_name, show);
         let how = if let Some(effect_id) = transition.strip_prefix("theater:") {
             let effect = Effect::from_id(effect_id).ok_or(format!("unknown effect '{effect_id}'"))?;
             unsafe { (f.set_transition)(item, show, std::ptr::null_mut()) };
@@ -409,7 +503,7 @@ pub fn set_visibility(
                 let settings_c = cstring(if settings.trim().is_empty() { "{}" } else { settings });
                 let data = unsafe { (f.data_create_from_json)(settings_c.as_ptr()) };
                 let type_c = cstring(type_id);
-                let created = unsafe { (f.source_create_private)(type_c.as_ptr(), c"Theater visibility".as_ptr(), data) };
+                let created = unsafe { (f.source_create_private)(type_c.as_ptr(), OURS.as_ptr(), data) };
                 if !data.is_null() {
                     unsafe { (f.data_release)(data) };
                 }
@@ -427,6 +521,13 @@ pub fn set_visibility(
         };
 
         unsafe { (f.sceneitem_set_visible)(item, show) };
+        let playing = unsafe { (f.get_transition)(item, show) };
+        if playing.is_null() {
+            give_back_transition(scene_name, source_name, show, 0);
+        } else {
+            let (scene, source, playing) = (scene_name.to_string(), source_name.to_string(), playing as usize);
+            crate::source_redeem::later(Duration::from_millis(duration_ms as u64 + 250), move || give_back_transition(&scene, &source, show, playing));
+        }
         // The Studio's own copy of the visibility
         for s in crate::state::get_state().studio_sources.write().iter_mut() {
             if s.name == source_name && (s.scene == scene_name || s.scene.is_empty()) {

@@ -170,6 +170,7 @@ public:
     void update();
     void hide();
     void resize(int w, int h);
+    unsigned long long effectiveWinId() const;
     void setWindowTitle(const QString &title);
     void setStyleSheet(const QString &styleSheet);
     static QWidget *createWindowContainer(QWindow *window, QWidget *parent = nullptr, QFlags<Qt::WindowType> flags = {});
@@ -1035,6 +1036,20 @@ __declspec(dllexport) uint32_t trust_ui_create_dock(const char *dock_id, const c
     return handle;
 }
 
+// A floating dock left at Qt's smallest size (200 x 100: an egui dock has no
+// size of its own to ask for) is given a usable one. A docked one, or one the
+// user sized, is left as it is.
+static void grow_if_tiny(QWidget *dock) {
+    HWND hwnd = dock ? (HWND)dock->effectiveWinId() : nullptr;
+    RECT r;
+    if (!hwnd || (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) || !GetClientRect(hwnd, &r)) return;
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0) dpi = 96;
+    if (MulDiv(r.bottom - r.top, 96, dpi) >= 160) return;
+    dock->resize(340, 460);
+    qt_log("[trust_qt] Dock window %p was tiny: resized", (void*)hwnd);
+}
+
 // Shows a native window of Theater's (an egui dock: a window of the Studio's
 // thread) inside a dock made by trust_ui_create_dock. Qt's window container
 // keeps it the dock's size, docked or floating.
@@ -1055,6 +1070,7 @@ __declspec(dllexport) bool trust_ui_embed_native_window(uint32_t container_handl
     }
     holder->show();
     g_native_windows[container_handle] = window;
+    grow_if_tiny(content->parentWidget());
     qt_log("[trust_qt] Embedded native window %p in dock handle %u", (void*)native_window, container_handle);
     return true;
 }
@@ -1468,6 +1484,7 @@ __declspec(dllexport) void trust_ui_show_dock(uint32_t dock_handle) {
     qt_log("[trust_qt] Showing dock handle %u: targetWidget=%p", dock_handle, topDock);
     if (topDock) {
         topDock->show();
+        if (g_native_windows.count(dock_handle)) grow_if_tiny(topDock);
         topDock->raise();
         topDock->activateWindow();
     }

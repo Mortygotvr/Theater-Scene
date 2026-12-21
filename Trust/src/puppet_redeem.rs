@@ -11,6 +11,11 @@
 //! file calls them contacts) are its impacts, as a throwable's hit: its
 //! Impact Audio, and its Screen Shake and Impact Reaction set to On Impact.
 //!
+//! A prefab can also send a second Puppet command at each impact frame (its
+//! `puppetAtImpact` setting): hide a GLB with a timer when the prefab grabs
+//! it, a shape key when it hits… With no Puppet source of its own, it goes to
+//! the prefab's.
+//!
 //! The redeem keeps the command as its `puppet` setting (the procedure's own
 //! JSON); its text settings take the redeem's wildcards ({1}, {2}…) when it
 //! fires. The Studio's form fills its lists from what the Puppets have.
@@ -211,7 +216,7 @@ pub fn fire(val: &Value, wildcards: &[String]) -> bool {
                 crate::obs_source::trust_log(&format!("[Puppet redeem] 🎭 {}", args));
                 // A GLB prefab: its contact section, timed by its contact frames
                 if is_prefab(Some(&args)) {
-                    prefab_effects(val, &out);
+                    prefab_effects(val, &out, at_impact(val, &args, wildcards));
                 }
                 true
             }
@@ -313,7 +318,7 @@ pub fn is_prefab(puppet: Option<&Value>) -> bool {
 /// `plan`): the Screen Shake and Impact Reaction set On Start now; at each
 /// contact frame (seconds from now), the Impact Audio, and the shake and the
 /// reaction set On Contact. On the avatar the prefab spawned with.
-fn prefab_effects(val: &Value, plan: &Value) {
+fn prefab_effects(val: &Value, plan: &Value, at_impact: Option<Value>) {
     use crate::physics::{ImpactReactionConfig, ShakeTiming};
     let text = |keys: &[&str]| keys.iter().find_map(|k| val.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())).map(str::to_string);
     let sound = text(&["collisionSound", "collision_sound", "collisionSoundPath", "collision_sound_path"]);
@@ -333,7 +338,7 @@ fn prefab_effects(val: &Value, plan: &Value) {
     let contacts: Vec<f64> = plan.get("contacts").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|t| t.as_f64()).filter(|t| t.is_finite() && *t >= 0.0).collect()).unwrap_or_default();
     let on_contact = reaction.at(ShakeTiming::Impact);
     let shake_on = shakes(ShakeTiming::Impact);
-    if contacts.is_empty() || (sound.is_none() && !shake_on && on_contact.is_none()) {
+    if contacts.is_empty() || (sound.is_none() && !shake_on && on_contact.is_none() && at_impact.is_none()) {
         return;
     }
     let _ = std::thread::Builder::new().name("puppet-prefab-contacts".into()).spawn(move || {
@@ -352,9 +357,50 @@ fn prefab_effects(val: &Value, plan: &Value) {
             if let Some(r) = &on_contact {
                 crate::physics::fire_impact_reaction(r, &target, cx, cy);
             }
+            if let Some(cmd) = &at_impact {
+                let out = crate::obs_procs::call_proc_json(PROC, &cmd.to_string()).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                match out {
+                    Some(o) if o.get("ok").and_then(|v| v.as_bool()) == Some(false) => {
+                        crate::obs_source::trust_log(&format!("[Puppet redeem] ⚠️ At the impact: {}", o.get("error").and_then(|e| e.as_str()).unwrap_or("failed")))
+                    }
+                    None => crate::obs_source::trust_log("[Puppet redeem] ⚠️ At the impact: Theater Puppet isn't loaded"),
+                    Some(_) => crate::obs_source::trust_log(&format!("[Puppet redeem] 🎭 At the impact: {cmd}")),
+                }
+            }
             crate::obs_source::trust_log(&format!("[Puppet redeem] 💥 Prefab impact at {t:.2} s"));
         }
     });
+}
+
+/// A prefab redeem's command for its impact frames (`puppetAtImpact`), the
+/// wildcards put in, to the prefab's Puppet source when it names none
+fn at_impact(val: &Value, prefab: &Value, wildcards: &[String]) -> Option<Value> {
+    let cmd = val.get("puppetAtImpact").filter(|c| c.get("action").and_then(|a| a.as_str()).is_some_and(|a| !a.is_empty()))?;
+    let mut cmd = command(cmd, wildcards);
+    if get_str(&cmd, "source", "").trim().is_empty() {
+        cmd["source"] = prefab.get("source").cloned().unwrap_or(json!(""));
+    }
+    Some(cmd)
+}
+
+/// The prefab form's "At each impact frame, also" part: on, and its command
+/// (the same form as the redeem's). True when it changed
+pub fn at_impact_ui(ui: &mut egui::Ui, setting: &mut Option<Value>) -> bool {
+    let mut changed = false;
+    ui.add_space(8.0);
+    let mut on = setting.is_some();
+    if ui.checkbox(&mut on, "💥 At each impact frame, also a Puppet command").on_hover_text("Sent at each of the prefab's impact frames: hide a GLB of the avatar (with a timer to bring it back), a shape key, a tile… With no Puppet source, the prefab's.").changed() {
+        *setting = on.then(|| json!({ "action": "glb", "source": "", "visible": false, "timer": 0.0 }));
+        changed = true;
+    }
+    if setting.is_some() {
+        ui.push_id("puppet_at_impact", |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                changed |= editor_ui(ui, setting);
+            });
+        });
+    }
+    changed
 }
 
 /// A GLB's animations (Puppet's `prefab_info`: name, seconds, contacts),
@@ -913,7 +959,7 @@ pub fn editor_ui(ui: &mut egui::Ui, setting: &mut Option<Value>) -> bool {
                 Some(c) => {
                     let shown = if wanted.is_empty() { c.first() } else { c.iter().find(|(n, _, _)| *n == wanted) };
                     let line = match shown {
-                        Some((n, d, k)) if *k > 0 => format!("{n}: {d:.2} s, {k} impact frame(s): the Impact settings (below) run at each."),
+                        Some((n, d, k)) if *k > 0 => format!("{n}: {d:.2} s, {k} impact frame(s): the Impact settings (below), and the command at each impact frame (further down) if on, run at each."),
                         Some((n, d, _)) => format!("{n}: {d:.2} s, no impact frame (in Blender: timeline markers named \"impact\", exported with Theater Rig enabled)."),
                         None if wanted == "random" => format!("One of its {} animations, picked each time.", c.len()),
                         None => "No animation of that name in this GLB.".to_string(),
@@ -997,6 +1043,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(no_animation(Some(&json!({ "ok": false, "error": "no animation \"A\"" })), "A"));
         assert!(!no_animation(Some(&json!({ "ok": true })), "A") && !no_animation(None, "A"));
+    }
+
+    #[test]
+    fn a_prefabs_impact_command_goes_to_its_puppet() {
+        let prefab = json!({ "action": "prefab", "glb": "thief.glb", "source": "🎭 Theater Puppet 3" });
+        // No source of its own: the prefab's; the wildcards put in
+        let val = json!({ "puppetAtImpact": { "action": "glb", "glb": "{1}", "visible": false, "timer": 2.5, "source": "" } });
+        let cmd = at_impact(&val, &prefab, &["Beard".to_string()]).unwrap();
+        assert_eq!(cmd, json!({ "action": "glb", "glb": "Beard", "visible": false, "timer": 2.5, "source": "🎭 Theater Puppet 3" }));
+        // Its own source is kept
+        let val = json!({ "puppetAtImpact": { "action": "shape", "key": "Blink", "source": "Other" } });
+        assert_eq!(at_impact(&val, &prefab, &[]).unwrap()["source"], "Other");
+        // None set (or no action): nothing sent
+        assert!(at_impact(&json!({}), &prefab, &[]).is_none());
+        assert!(at_impact(&json!({ "puppetAtImpact": {} }), &prefab, &[]).is_none());
+        // Saved in the redeem's file as puppetAtImpact
+        let c: crate::studio_app::RedeemConfig = serde_json::from_str(r#"{ "name": "Thief", "version": "1.0", "type": "puppet", "puppet": { "action": "prefab" }, "puppetAtImpact": { "action": "glb" } }"#).unwrap();
+        assert_eq!(c.puppet_at_impact.unwrap()["action"], "glb");
     }
 
     #[test]

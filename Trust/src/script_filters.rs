@@ -1856,6 +1856,11 @@ unsafe fn sources_with_filter(fns: &Fns, filter_id: &str) -> Vec<String> {
     names
 }
 
+/// Every source of OBS (its scenes aside). OBS's UI thread only.
+pub(crate) fn all_source_names() -> Vec<String> {
+    fns().map(|f| unsafe { sources_with_filter(f, "") }).unwrap_or_default()
+}
+
 /// The other filter `link` is linked to, for the settings `settings` (with
 /// a reference to release); null if there's none. OBS's UI thread only.
 unsafe fn linked_filter(fns: &Fns, settings: P, link: &RemoteLink) -> P {

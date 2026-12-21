@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Linking trust_qt.dll with delayload..."
-& $link /DLL /OUT:"$outDir\trust_qt.dll" "$outDir\qt_dialog_win.obj" /LIBPATH:"$msvcLib" /LIBPATH:"$sdkLib\ucrt\x64" /LIBPATH:"$sdkLib\um\x64" /LIBPATH:"$PSScriptRoot\obs_libs" Qt6Core.lib Qt6Gui.lib Qt6Widgets.lib obs-frontend-api.lib /DELAYLOAD:Qt6Core.dll /DELAYLOAD:Qt6Widgets.dll /DELAYLOAD:Qt6Gui.dll /DELAYLOAD:obs-frontend-api.dll delayimp.lib
+& $link /DLL /OUT:"$outDir\trust_qt.dll" "$outDir\qt_dialog_win.obj" /LIBPATH:"$msvcLib" /LIBPATH:"$sdkLib\ucrt\x64" /LIBPATH:"$sdkLib\um\x64" /LIBPATH:"$PSScriptRoot\obs_libs" Qt6Core.lib Qt6Gui.lib Qt6Widgets.lib obs-frontend-api.lib /DELAYLOAD:Qt6Core.dll /DELAYLOAD:Qt6Widgets.dll /DELAYLOAD:Qt6Gui.dll /DELAYLOAD:obs-frontend-api.dll delayimp.lib user32.lib
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Linking failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE

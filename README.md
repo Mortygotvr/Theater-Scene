@@ -4,6 +4,7 @@ An OBS Studio plugin, written in Rust, that turns stream events into on-screen e
 
 - **Redeems:** throwables that hit your avatar's real outline (not its box), water, fire, lightning, and avatar reactions (bounce, drip, jolt, or any Lua shader). Custom redeems can be written in Lua or Rhai (`fn on_redeem(params)`, see `scripts/doom.rhai`).
 - **Poses:** saved positions, sizes, filters and volumes for every source in a scene, played back with an animation.
+- **Set OBS Source redeems:** show, hide or toggle a source (with a transition), set its volume, turn its filters on or off and change their settings, for a time or for good.
 - **Scene Studio:** a window to place sources, set targets, and edit poses and redeems.
 - **Rhai scripts:** OBS sources and filters written as `.rhai` files, such as the chat, the alerts and the deck, and redeem scripts. They reload when you save them.
 - **Docks** for scene switching and redeems.
