@@ -16,7 +16,7 @@ fn defaults() {
     #{
         width: 1920, height: 1080,
         title: "Legendary Supporters", subtitle: "Thank you for making the Theatre possible",
-        include_twitch: true, include_patreon: true, include_kofi: true,
+        include_twitch: true, include_patreon: true, include_kofi: true, restart_on_show: false,
         grouping: "platform", direction: "vertical", speed: 60.0, badges: true,
         font: "Outfit", title_size: 56, name_size: 32, spacing: 12,
         title_color: rgba(0, 255, 204, 1.0), subtitle_color: rgba(255, 255, 255, 0.65),
@@ -30,6 +30,7 @@ fn properties() {
         info("Your supporters as end credits: Twitch subscribers, Patreon patrons and Ko-fi supporters, from the Theater API plugins. New ones join during the stream. Drawn by Theater: no browser needed."),
         button("test", "💖 Show test names"),
         button("restart", "⟲ Start the roll again"),
+        toggle("restart_on_show", "Start the roll again when it comes on the stream (its scene switched to, or it made visible)"),
         text("title", "Title"),
         text("subtitle", "Subtitle"),
         toggle("include_twitch", "Twitch subscribers (Theater API · Twitch)"),
@@ -152,6 +153,11 @@ fn on_button(key) {
     } else if key == "restart" {
         this.pos = 0.0;
     }
+}
+
+// On the stream (its scene switched to, or it made visible): from the start
+fn on_activate() {
+    if this.settings.restart_on_show == true { this.pos = 0.0; }
 }
 
 // Everyone to show: the plugins' lists, the stream's new supporters, the test names

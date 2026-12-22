@@ -19,7 +19,7 @@ fn defaults() {
         preset: "rosia_gothic", applied_preset: "", match_chat: false,
         width: 1920, height: 1080,
         title: "Legendary Supporters", subtitle: "Thank you for helping the garden bloom",
-        include_twitch: true, include_patreon: true, include_kofi: true,
+        include_twitch: true, include_patreon: true, include_kofi: true, restart_on_show: false,
         grouping: "platform", direction: "vertical", speed: 50.0, badges: true,
         font: "Roboto Mono", title_size: 52, name_size: 30, spacing: 12,
         bg: rgba(18, 18, 26, 0.92), title_color: rgba(255, 75, 125, 1.0), subtitle_color: rgba(200, 200, 220, 0.85),
@@ -65,6 +65,7 @@ fn properties() {
         info("Your supporters as end credits in Rosia's style: Twitch subscribers, Patreon patrons and Ko-fi supporters, from the Theater API plugins. Whoever supports during the stream gets a rose-framed banner, then joins the credits. Drawn by Theater: no browser needed."),
         button("test", "🌹 Show test names and a banner"),
         button("restart", "⟲ Start the roll again"),
+        toggle("restart_on_show", "Start the roll again when it comes on the stream (its scene switched to, or it made visible)"),
         choice("preset", "Theme", [["Rosia Gothic", "rosia_gothic"], ["Ruby Noir", "ruby_noir"], ["Tea Rose", "tea_rose"], ["Retro Arcade", "retro_arcade"]]),
         toggle("match_chat", "Look like the 🌹 Rosia Chat (its colours, font, roses; follows its changes)"),
         text("title", "Title"),
@@ -240,6 +241,11 @@ fn on_button(key) {
     } else if key == "restart" {
         this.pos = 0.0;
     }
+}
+
+// On the stream (its scene switched to, or it made visible): from the start
+fn on_activate() {
+    if this.settings.restart_on_show == true { this.pos = 0.0; }
 }
 
 // Everyone to show: the plugins' lists, the stream's new supporters, the test names

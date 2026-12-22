@@ -328,6 +328,76 @@ fn emote_of(tag) {
     ()
 }
 
+// Typed emoji (😀, ❤️, 👍🏽, flags, families, keycaps…) as pictures from
+// Google's Noto emoji, like YouTube's: the text fonts draw them flat or not
+// at all. One that has no picture shows as its text.
+fn emoji_cp(n) {
+    (n >= 0x1F000 && n <= 0x1FAFF) || (n >= 0x2600 && n <= 0x27BF) || (n >= 0x2B05 && n <= 0x2B07)
+        || n == 0x2B1B || n == 0x2B1C || n == 0x2B50 || n == 0x2B55 || n == 0x231A || n == 0x231B
+        || n == 0x2328 || n == 0x23CF || (n >= 0x23E9 && n <= 0x23FA) || n == 0x3030 || n == 0x303D
+        || n == 0x3297 || n == 0x3299
+}
+
+fn emoji_hex(n) {
+    let h = to_hex(n);
+    while h.len() < 4 { h = "0" + h; }
+    h
+}
+
+fn emoji_part(seq, shown) {
+    #{ t: "emote", src: "https://fonts.gstatic.com/s/e/notoemoji/latest/" + seq + "/72.png", name: shown, emoji: true }
+}
+
+// `parts` with the emoji in their text taken out as emote parts
+fn with_emoji(parts) {
+    let out = [];
+    for p in parts {
+        if p.t != "text" { out.push(p); continue; }
+        let text = "";
+        // The emoji being read: its code points (hex, joined by _) and characters
+        let seq = "";
+        let shown = "";
+        let joining = false;
+        let flags = 0;
+        let last = 0;
+        for c in p.s.chars() {
+            let n = c.to_int();
+            if seq != "" {
+                if n == 0xFE0F { shown += c; continue; }
+                if n == 0x20E3 || (n >= 0x1F3FB && n <= 0x1F3FF) || (n >= 0xE0020 && n <= 0xE007F) { seq += "_" + emoji_hex(n); shown += c; continue; }
+                if n == 0x200D { seq += "_200d"; shown += c; joining = true; continue; }
+                if joining && emoji_cp(n) { seq += "_" + emoji_hex(n); shown += c; joining = false; continue; }
+                if flags == 1 && n >= 0x1F1E6 && n <= 0x1F1FF { seq += "_" + emoji_hex(n); shown += c; flags = 2; continue; }
+                out.push(emoji_part(seq, shown));
+                seq = "";
+                shown = "";
+                joining = false;
+                flags = 0;
+            }
+            if n == 0xFE0F && text != "" && (last == 0x23 || last == 0x2A || (last >= 0x30 && last <= 0x39) || last >= 0xA9) {
+                // A text character asked to show as emoji (©️, ™️, the keycap 1️⃣)
+                shown = text.sub_string(text.len() - 1) + c;
+                text = text.sub_string(0, text.len() - 1);
+                if text != "" { out.push(#{ t: "text", s: text }); text = ""; }
+                seq = emoji_hex(last);
+                continue;
+            }
+            if emoji_cp(n) {
+                if text != "" { out.push(#{ t: "text", s: text }); text = ""; }
+                seq = emoji_hex(n);
+                shown = "" + c;
+                flags = if n >= 0x1F1E6 && n <= 0x1F1FF { 1 } else { 0 };
+                continue;
+            }
+            text += c;
+            last = n;
+        }
+        if seq != "" { out.push(emoji_part(seq, shown)); }
+        if text != "" { out.push(#{ t: "text", s: text }); }
+    }
+    out
+}
+
 fn tokenize(text) {
     let parts = [];
     let rest = text;
@@ -353,7 +423,7 @@ fn tokenize(text) {
         rest = rest.sub_string(close + 1);
     }
     if pending != "" { parts.push(#{ t: "text", s: pending }); }
-    parts
+    with_emoji(parts)
 }
 
 fn badge_of(tag) {
@@ -938,6 +1008,9 @@ fn body_items(m, st) {
             let w = (num(size[0]) * k).round();
             let h = (num(size[1]) * k).round();
             items.push(icon_item(w + 4.0, h + 10.0, [#{ image: p.src, x: 2.0, y: 5.0, w: w, h: h, radius: 6.0 }]));
+        } else if p.emoji == true && !st.emotes {
+            // Emotes off: a typed emoji stays text
+            items += word_items(p.name, st.msg_color, st.w_msg, st);
         } else if st.emotes {
             let size = image_size(p.src);
             let h = st.emote_h;
@@ -945,7 +1018,7 @@ fn body_items(m, st) {
             if none(size) {
                 pending = true;
             } else if num(size[0]) <= 0.0 {
-                items += word_items(p.name + " ", st.msg_color, st.w_msg, st);
+                items += word_items(p.name + (if p.emoji == true { "" } else { " " }), st.msg_color, st.w_msg, st);
                 continue;
             } else {
                 w = (num(size[0]) * h / fmax(1.0, num(size[1]))).round();

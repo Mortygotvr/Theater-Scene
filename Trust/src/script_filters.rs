@@ -1268,7 +1268,7 @@ fn register_file(fns: &Fns, path: &Path) -> ScriptFile {
         get_defaults: None,
         get_properties: None,
         update: Some(update),
-        activate: None,
+        activate: is_source.then_some(activate as unsafe extern "C" fn(P)),
         deactivate: None,
         show: None,
         hide: None,
@@ -1416,6 +1416,10 @@ struct Instance {
     events: Option<crossbeam_channel::Receiver<Arc<str>>>,
     /// The WebSocket its script listens to (`this.feed`), and its messages
     feed: Mutex<Option<(String, crossbeam_channel::Receiver<Arc<str>>)>>,
+    /// A source shown on the stream since its last tick (OBS's activate: its
+    /// scene switched to, or it made visible in the scene that's on), for
+    /// its script's on_activate
+    went_live: std::sync::atomic::AtomicBool,
     state: Mutex<InstanceState>,
 }
 
@@ -1698,6 +1702,7 @@ unsafe extern "C" fn create(settings: P, source: P) -> P {
         size: std::sync::atomic::AtomicU64::new((400u64 << 32) | 600),
         events,
         feed: Mutex::new(None),
+        went_live: std::sync::atomic::AtomicBool::new(false),
         state: Mutex::new(InstanceState {
             this: new_this(),
             uniforms: None,
@@ -2094,6 +2099,14 @@ unsafe extern "C" fn update(data: P, settings: P) {
     unsafe { instance.apply(fns, effects, Some(settings), &view) };
 }
 
+/// A source shown on the stream: its script's on_activate at its next tick
+unsafe extern "C" fn activate(data: P) {
+    if !data.is_null() {
+        let instance = unsafe { &*(data as *const Instance) };
+        instance.went_live.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 unsafe extern "C" fn video_tick(data: P, seconds: f32) {
     let (Some(fns), false) = (fns(), data.is_null()) else { return };
     let instance = unsafe { &*(data as *const Instance) };
@@ -2139,6 +2152,14 @@ unsafe extern "C" fn video_tick(data: P, seconds: f32) {
             if let Some((_, rx)) = feed.as_ref() {
                 messages.extend(rx.try_iter().take(MAX_EVENTS_PER_TICK));
             }
+        }
+        // Shown on the stream (its scene switched to, or made visible)
+        if instance.went_live.swap(false, std::sync::atomic::Ordering::SeqCst) && compiled.kind == ScriptKind::Source && compiled.has("on_activate") {
+            let (result, effects) = call_collecting(&compiled, &mut state.this, "on_activate", ());
+            if let Err(e) = result {
+                state.report(instance.ty, Some(e));
+            }
+            all_effects.push(effects);
         }
         for key in clicks {
             let (result, effects) = call_collecting(&compiled, &mut state.this, "on_button", (key,));
@@ -3079,6 +3100,32 @@ mod tests {
         group_looks(&done, &mut looks);
         assert!(looks.iter().all(|(clip, add)| clip.is_none() && !add), "{looks:?}");
         assert!(texts(&chat.frame(0.1)).join("|").contains("light bar test"));
+    }
+
+    #[test]
+    fn the_thanks_start_again_on_the_stream_when_asked() {
+        let mut loaded = 0;
+        for file in ["theater_thanks.rhai", "legacy_thanks.rhai", "Rosia_thanks.rhai"] {
+            let Some(mut thanks) = Chat::load(file) else { continue };
+            loaded += 1;
+            assert!(thanks.compiled.has("on_activate"), "{file}");
+            let pos = |t: &Chat| t.this.read_lock::<Map>().unwrap().get("pos").and_then(|p| p.as_float().ok()).unwrap();
+            let activate = |t: &mut Chat| {
+                let _ = call_collecting(&t.compiled, &mut t.this, "on_activate", ()).0.unwrap_or_else(|e| panic!("{file}: {e}"));
+            };
+            for _ in 0..4 {
+                thanks.frame(0.5);
+            }
+            let rolled = pos(&thanks);
+            assert!(rolled != 0.0, "{file}: it didn't roll");
+            // Off (as it comes): on the stream, it goes on where it was
+            activate(&mut thanks);
+            assert_eq!(pos(&thanks), rolled, "{file}: restarted with the option off");
+            thanks.update(&[("restart_on_show", Dynamic::from_bool(true))]);
+            activate(&mut thanks);
+            assert_eq!(pos(&thanks), 0.0, "{file}: not restarted");
+        }
+        assert!(loaded > 0, "no thanks filter found");
     }
 
     #[test]
