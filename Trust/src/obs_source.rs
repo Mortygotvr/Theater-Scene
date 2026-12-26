@@ -2069,6 +2069,7 @@ pub fn sync_studio_sources_for_scene(scene_name: &str) {
                 default_height: item.height,
                 default_roll: item.roll,
                 mask_alpha: elsewhere.as_ref().and_then(|s| s.mask_alpha),
+                ignore: elsewhere.as_ref().is_some_and(|s| s.ignore),
             });
         }
     }
@@ -2276,6 +2277,15 @@ pub fn apply_obs_sceneitem_transform_full(
     match_obs: bool,
     is_visible: bool,
 ) -> bool {
+    // Ignored: Scene neither moves it nor shows/hides it in OBS
+    let ignored = crate::state::get_state()
+        .studio_sources
+        .read()
+        .iter()
+        .any(|s| s.ignore && s.name == source_name && (s.scene.is_empty() || scene_name.is_empty() || s.scene == scene_name));
+    if ignored {
+        return true;
+    }
     let (sc_source, item) = find_scene_item(fns, scene_name, source_name);
     if item.is_null() {
         if !sc_source.is_null() {
@@ -2715,6 +2725,13 @@ unsafe extern "C" fn rust_render_scene_item_cb(
 
         // Render with 3D perspective divide, pitch, yaw, roll, and resize for ALL sources regardless of target status!
         if let Some(mut src) = studio_source {
+            // Ignored: OBS's visibility and no 3D tilt of Scene's (its
+            // position and size come from OBS below)
+            if src.ignore {
+                src.is_visible = draw.visible;
+                src.pitch = 0.0;
+                src.yaw = 0.0;
+            }
             if !src.is_visible && !playing {
                 return true;
             }
@@ -2743,7 +2760,7 @@ unsafe extern "C" fn rust_render_scene_item_cb(
             let is_script_active = crate::custom_lua::is_custom_script_active()
                 || crate::custom_lua::is_source_under_script(&src.name);
 
-            if src.match_obs && !is_script_active {
+            if src.ignore || (src.match_obs && !is_script_active) {
                 let mut pos = ObsVec2 { x: 0.0, y: 0.0 };
                 if let Some(get_pos) = scene_fns.obs_sceneitem_get_pos {
                     get_pos(item, &mut pos);
@@ -2789,6 +2806,19 @@ unsafe extern "C" fn rust_render_scene_item_cb(
                         s.width = src.width;
                         s.height = src.height;
                         s.roll = src.roll;
+                    }
+                }
+                // Ignored: the hits and redeems see OBS's visibility too
+                if src.ignore {
+                    let stale = state.studio_sources.read().iter().any(|s| s.name == src.name
+                        && (s.is_visible != src.is_visible || s.pitch != 0.0 || s.yaw != 0.0));
+                    if stale {
+                        let mut sources = state.studio_sources.write();
+                        if let Some(s) = sources.iter_mut().find(|s| s.name == src.name) {
+                            s.is_visible = src.is_visible;
+                            s.pitch = 0.0;
+                            s.yaw = 0.0;
+                        }
                     }
                 }
             }
@@ -7305,6 +7335,7 @@ mod tests {
             is_target, match_obs: true, is_visible: true, file_path: String::new(),
             default_x: 0.0, default_y: 0.0, default_width: 10.0, default_height: 10.0, default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
         // The same source in two scenes, ticked in the second one saved
         let disk = [src("Chat", false), src("Game", true)];
@@ -8004,6 +8035,7 @@ mod tests {
             default_height: 300.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
         state.studio_sources.write().push(src.clone());
 
@@ -8262,6 +8294,7 @@ mod tests {
             default_height: 100.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
         state.studio_sources.write().push(src.clone());
 
@@ -8357,6 +8390,7 @@ mod tests {
             default_height: 100.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
         state.studio_sources.write().push(src.clone());
 

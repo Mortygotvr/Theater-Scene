@@ -3271,6 +3271,7 @@ pub fn read_disk_targets() -> Vec<crate::StudioSource> {
                     let default_height = def_xf.and_then(|c| c.get("height")).and_then(|v| v.as_f64()).unwrap_or(height as f64) as f32;
                     let default_roll = def_xf.and_then(|c| c.get("roll")).and_then(|v| v.as_f64()).unwrap_or(roll as f64) as f32;
                     let mask_alpha = item.get("mask_alpha").and_then(|v| v.as_u64()).map(|a| a.min(255) as u8);
+                    let ignore = item.get("ignore").and_then(|v| v.as_bool()).unwrap_or(false);
 
                     loaded_sources.push(crate::StudioSource {
                         scene,
@@ -3293,6 +3294,7 @@ pub fn read_disk_targets() -> Vec<crate::StudioSource> {
                         default_height,
                         default_roll,
                         mask_alpha,
+                        ignore,
                     });
                 }
                 println!("[Trust Studio] 📥 Loaded {} target sources and {} coordinate sets from '{}'", loaded_sources.len(), loaded_sets.len(), path.display());
@@ -4157,6 +4159,8 @@ impl eframe::App for StudioApp {
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new("Target").strong());
                             ui.label(egui::RichText::new("Visible").strong());
+                            ui.label(egui::RichText::new("Ignore").strong())
+                                .on_hover_text("Scene leaves it as OBS has it: no pose, move or hiding of Scene's");
                             ui.label(egui::RichText::new("Name").strong());
                             ui.label(egui::RichText::new("Pos").strong());
                             ui.end_row();
@@ -4176,6 +4180,15 @@ impl eframe::App for StudioApp {
                                     sources_modified = true;
                                     save_requested = true;
                                     crate::queue_studio_transform_update(&src);
+                                }
+
+                                // Ignore Checkbox
+                                if ui.checkbox(&mut src.ignore, "")
+                                    .on_hover_text("Scene leaves it as OBS has it: no pose, move or hiding of Scene's")
+                                    .changed()
+                                {
+                                    sources_modified = true;
+                                    save_requested = true;
                                 }
 
                                 // Name / Selection Button
@@ -4235,6 +4248,10 @@ impl eframe::App for StudioApp {
                                 crate::queue_studio_transform_update(&src);
                             }
                             if ui.checkbox(&mut src.is_target, "🎯 Target").changed() {
+                                sources_modified = true;
+                                save_requested = true;
+                            }
+                            if ui.checkbox(&mut src.ignore, "🙈 Ignore").on_hover_text("Scene leaves it as OBS has it: no pose, move or hiding of Scene's").changed() {
                                 sources_modified = true;
                                 save_requested = true;
                             }
@@ -5641,6 +5658,12 @@ pub fn save_targets_to_disk(sources: &[crate::StudioSource]) -> usize {
         match src.mask_alpha {
             Some(a) => { obj.insert("mask_alpha".to_string(), serde_json::json!(a)); }
             None => { obj.remove("mask_alpha"); }
+        }
+        // Scene leaves it as OBS has it (no poses, moves or hiding)
+        if src.ignore {
+            obj.insert("ignore".to_string(), serde_json::Value::Bool(true));
+        } else {
+            obj.remove("ignore");
         }
         if !src.file_path.is_empty() {
             obj.insert("file_path".to_string(), serde_json::Value::String(src.file_path.clone()));
@@ -8426,7 +8449,7 @@ mod tests {
         let mut src = crate::StudioSource {
             scene: String::new(), name: "Jar".into(), slot: 0, x: 0.0, y: 0.0, width: 20.0, height: 20.0,
             roll: 0.0, pitch: 0.0, yaw: 0.0, is_target: true, match_obs: false, is_visible: true, file_path: String::new(),
-            default_x: 0.0, default_y: 0.0, default_width: 20.0, default_height: 20.0, default_roll: 0.0, mask_alpha: None,
+            default_x: 0.0, default_y: 0.0, default_width: 20.0, default_height: 20.0, default_roll: 0.0, mask_alpha: None, ignore: false,
         };
         let solid = |src: &crate::StudioSource| {
             let (_, mask, _) = crate::tracker::scan_rgba_with_3d_transform(&px, w, h, w * 4, &t, 0.0, 0.0, &src.mask_config(&settings));
@@ -8494,7 +8517,7 @@ mod tests {
                 scene: String::new(), name: "Test Placeholder".to_string(), slot: 0,
                 x: 0.0, y: 0.0, width: 100.0, height: 100.0, roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: false, match_obs: false, is_visible: true, file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             });
         }
     }
@@ -8739,7 +8762,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
             roll: 0.0, pitch: 0.0, yaw: 0.0,
             is_target: false, match_obs: true, is_visible: true,
             file_path: String::new(),
-            default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+            default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
         };
         let snapshots = snapshot_all_sources(&[source("Stream", f32::INFINITY, f32::NAN), source("Tv", 640.0, 360.0)]);
         assert_eq!((snapshots[0].width, snapshots[0].height), (0.0, 0.0), "non-finite sizes are never saved");
@@ -9126,7 +9149,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: false, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             },
             crate::StudioSource {
                 scene: "Scène".to_string(),
@@ -9136,7 +9159,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: true, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             },
             crate::StudioSource {
                 scene: "Scène".to_string(),
@@ -9146,7 +9169,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: false, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             },
             crate::StudioSource {
                 scene: "Scène".to_string(),
@@ -9156,7 +9179,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: false, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             },
         ];
 
@@ -9207,7 +9230,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: true, match_obs: false, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 200.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 200.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             }
         ];
 
@@ -9285,6 +9308,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
             default_height: 207.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
 
         crate::obs_source::reset_studio_source_to_obs("Scène", &mut src);
@@ -9396,7 +9420,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 1.0, pitch: 2.0, yaw: 3.0,
                 is_target: true, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             },
             crate::StudioSource {
                 scene: "Scène".to_string(),
@@ -9406,7 +9430,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: false, match_obs: false, is_visible: false,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 150.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 150.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             }
         ];
 
@@ -9431,7 +9455,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: true, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 100.0, default_height: 100.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             }
         ];
 
@@ -9525,7 +9549,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
                 roll: 0.0, pitch: 0.0, yaw: 0.0,
                 is_target: true, match_obs: true, is_visible: true,
                 file_path: String::new(),
-                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 200.0, default_roll: 0.0, mask_alpha: None,
+                default_x: 0.0, default_y: 0.0, default_width: 200.0, default_height: 200.0, default_roll: 0.0, mask_alpha: None, ignore: false,
             }
         ];
 
@@ -10203,6 +10227,7 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
             default_height: 100.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
 
         {

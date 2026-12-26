@@ -539,6 +539,7 @@ mod tests {
                 default_height: 400.0,
                 default_roll: 0.0,
                 mask_alpha: None,
+                ignore: false,
             });
             sources.push(crate::StudioSource {
                 scene: "Scène".to_string(),
@@ -561,6 +562,7 @@ mod tests {
                 default_height: 200.0,
                 default_roll: 0.0,
                 mask_alpha: None,
+                ignore: false,
             });
         }
 
@@ -609,6 +611,7 @@ mod tests {
             default_height: 500.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
         state.studio_sources.write().push(test_source);
 
@@ -702,6 +705,7 @@ mod tests {
             default_height: 100.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         };
 
         {

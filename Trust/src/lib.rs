@@ -1800,6 +1800,11 @@ pub struct StudioSource {
     /// Settings' one: a glass jar's walls alone (Theater Rig's glass picture)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_alpha: Option<u8>,
+    /// Scene leaves it alone: drawn where OBS has it, with OBS's visibility,
+    /// whatever a pose, a script or the Studio says, and never moved, hidden
+    /// or shown in OBS by Scene
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -1908,6 +1913,7 @@ pub extern "C" fn trust_studio_add_source_v2(
             default_height: height,
             default_roll: roll,
             mask_alpha: None,
+            ignore: false,
         });
     }
 }
@@ -4008,6 +4014,7 @@ mod tests {
             default_height: 50.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         });
 
         // Create a 400x300 buffer with transparent layer background [0,0,0,0]
@@ -4085,6 +4092,7 @@ mod tests {
             default_height: 100.0,
             default_roll: 45.0,
             mask_alpha: None,
+            ignore: false,
         });
 
         let cw = 400u32;
@@ -4149,6 +4157,7 @@ mod tests {
             default_height: 100.0,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         });
 
         let cw = 400u32;

@@ -460,7 +460,7 @@ mod depth_tests {
         let src = crate::StudioSource {
             scene: String::new(), name: "PlacedPuppetTest".into(), slot: 0, x: 100.0, y: 50.0, width: 800.0, height: 400.0,
             roll: 0.0, pitch: 0.0, yaw: 0.0, is_target: false, match_obs: false, is_visible: true, file_path: String::new(),
-            default_x: 0.0, default_y: 0.0, default_width: 800.0, default_height: 400.0, default_roll: 0.0, mask_alpha: None,
+            default_x: 0.0, default_y: 0.0, default_width: 800.0, default_height: 400.0, default_roll: 0.0, mask_alpha: None, ignore: false,
         };
         state.studio_sources.write().push(src);
         let (slots, masks) = (HashMap::new(), HashMap::new());

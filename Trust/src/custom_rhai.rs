@@ -416,6 +416,7 @@ mod tests {
             default_height: h,
             default_roll: 0.0,
             mask_alpha: None,
+            ignore: false,
         }
     }
 
