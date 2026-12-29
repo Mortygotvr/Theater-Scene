@@ -17,7 +17,8 @@
 //! get_canvas_size ([w, h]), get_target_pos ([cx, cy, w, h, active]),
 //! get_target_info, get_targets, get_sources, set_source_transform,
 //! move_source, reset_source, reset_sources, save_source_poses; plus
-//! puppet_point(spec) ([x, y, depth]: "root" is the first Puppet's root bone, "Puppet 2:Head"…; () when there's none), random() (0 to 1, Rhai has none) and log(text) (Theater's log, as print
+//! puppet(command) (a Theater Puppet command, as its procedure's JSON: its
+//! answer), puppet_point(spec) ([x, y, depth]: "root" is the first Puppet's root bone, "Puppet 2:Head"…; () when there's none), random() (0 to 1, Rhai has none) and log(text) (Theater's log, as print
 //! does). Numbers can be whole or not. Relative file paths are looked for next
 //! to the script first. The top level runs first with `params` in scope, then
 //! `on_redeem(params)`.
@@ -129,7 +130,16 @@ fn trust_module(run: Arc<Running>) -> Module {
         &mut m,
         move |id: ImmutableString, picture: ImmutableString, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic| -> bool {
             let n = |v: &Dynamic| number(v).unwrap_or(0.0) as f32;
-            api::draw_picture(Some(&r.script), &id, &picture, n(&x), n(&y), n(&w), n(&h), None)
+            api::draw_picture(Some(&r.script), &id, &picture, n(&x), n(&y), n(&w), n(&h), 0.0, None)
+        },
+    );
+    // The same, turned about its middle (degrees, clockwise)
+    let r = run.clone();
+    FuncRegistration::new("draw_picture").set_into_module(
+        &mut m,
+        move |id: ImmutableString, picture: ImmutableString, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic, angle: Dynamic| -> bool {
+            let n = |v: &Dynamic| number(v).unwrap_or(0.0) as f32;
+            api::draw_picture(Some(&r.script), &id, &picture, n(&x), n(&y), n(&w), n(&h), n(&angle), None)
         },
     );
     let r = run.clone();
@@ -138,7 +148,7 @@ fn trust_module(run: Arc<Running>) -> Module {
         move |id: ImmutableString, picture: ImmutableString, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic, puppet: ImmutableString, depth: Dynamic| -> bool {
             let n = |v: &Dynamic| number(v).unwrap_or(0.0) as f32;
             let behind = Some((crate::puppet_parts::point_source(&puppet).to_string(), n(&depth)));
-            api::draw_picture(Some(&r.script), &id, &picture, n(&x), n(&y), n(&w), n(&h), behind)
+            api::draw_picture(Some(&r.script), &id, &picture, n(&x), n(&y), n(&w), n(&h), 0.0, behind)
         },
     );
     FuncRegistration::new("remove_picture").set_into_module(&mut m, |id: ImmutableString| api::remove_picture(&id));
@@ -162,6 +172,11 @@ fn trust_module(run: Arc<Running>) -> Module {
         },
     );
     FuncRegistration::new("remove_mask").set_into_module(&mut m, |name: ImmutableString| api::remove_mask(&name));
+    // A Theater Puppet command (a map, as its procedure's JSON): Puppet's answer
+    let r = run.clone();
+    FuncRegistration::new("puppet").set_into_module(&mut m, move |command: Map| -> Dynamic {
+        to_dynamic(&api::puppet(Some(&r.script), to_json(&Dynamic::from_map(command))))
+    });
     // [x, y, depth] on the canvas, or () when there's no such Puppet or point
     FuncRegistration::new("puppet_point").set_into_module(&mut m, |spec: ImmutableString| -> Dynamic {
         api::puppet_point(&spec).map_or(Dynamic::UNIT, |p| Dynamic::from_array(p.iter().map(|v| Dynamic::from_float(*v as f64)).collect()))
@@ -392,6 +407,56 @@ mod tests {
         state.hitboxes.write().remove("Test Avatar");
         assert!((0.45..1.0).contains(&took), "lasted {} s for a 0.5 s Duration", took);
         assert!(crate::redeem_api::pictures(false).is_empty() && crate::redeem_api::pictures(true).is_empty(), "the jar is gone after");
+    }
+
+    #[test]
+    fn summon_food_compiles_and_without_puppet_stops_at_once() {
+        let path = crate::paths::scripts_dir().join("summon_food.rhai");
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(is_redeem(&source));
+        check(&source).unwrap();
+        let sliders: Vec<String> = crate::studio_app::script_sliders(&source).into_iter().map(|s| s.name).collect();
+        assert_eq!(sliders, ["sound_at", "food_size"]);
+        // Food size (%): the food's width times it (none set: as made)
+        let engine = rhai::Engine::new();
+        let ast = engine.compile(&source).unwrap();
+        let width = |params: rhai::Map| engine.call_fn::<f64>(&mut rhai::Scope::new(), &ast, "food_size", (params,)).unwrap();
+        let made = width(rhai::Map::new());
+        let mut big = rhai::Map::new();
+        big.insert("food_size".into(), rhai::Dynamic::from(150_i64));
+        assert!(made > 0.05 && (width(big) - made * 1.5).abs() < 1e-9, "{made}");
+        let lists = crate::studio_app::script_lists(&source);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["picture", "sound", "chance"]);
+        // Its files are there, next to it
+        for f in ["summon_food/Summon Food.glb", "summon_food/cookie.png", "food_circle/letters.png", "food_circle/spinner.png", "food_circle/plate.png"] {
+            assert!(path.parent().unwrap().join(f).is_file(), "{f} is missing");
+        }
+        // No Puppet in tests: the animation can't play, it stops there
+        let t = std::time::Instant::now();
+        execute(&path.to_string_lossy(), &source, serde_json::json!({ "target": "", "foods": [{ "picture": "C:/nope.png", "chance": 50 }] })).unwrap();
+        assert!(t.elapsed().as_secs_f32() < 1.0, "it waited without a Puppet");
+    }
+
+    #[test]
+    fn the_food_circle_turns_its_ring_for_its_duration_then_goes() {
+        let path = crate::paths::scripts_dir().join("food_circle.rhai");
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(is_redeem(&source));
+        check(&source).unwrap();
+        let names: Vec<String> = crate::studio_app::script_sliders(&source).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["size", "pos_x", "pos_y", "spin_speed", "shown"]);
+        let script = path.to_string_lossy().into_owned();
+        let run = std::thread::spawn(move || execute(&script, &source, serde_json::json!({ "duration": 0.5, "spin_speed": 90 })).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let shown = crate::redeem_api::pictures(false);
+        let ring = shown.iter().find(|p| p.path.ends_with("spinner.png")).expect("the ring is drawn");
+        assert!(ring.angle > 5.0, "the ring turns: {}°", ring.angle);
+        assert!(shown.iter().any(|p| p.path.ends_with("plate.png") && p.angle == 0.0), "the plate stays still");
+        let letters = shown.iter().find(|p| p.path.ends_with("letters.png")).expect("the letters are drawn");
+        assert!((letters.angle + ring.angle).abs() < 1e-3, "the letters turn the other way: {}° and {}°", letters.angle, ring.angle);
+        run.join().unwrap();
+        assert!(!crate::redeem_api::pictures(false).iter().any(|p| p.path.contains("food_circle")), "gone after");
     }
 
     fn source(name: &str, x: f32, y: f32, w: f32, h: f32, is_target: bool) -> crate::StudioSource {

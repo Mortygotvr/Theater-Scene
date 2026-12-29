@@ -84,6 +84,16 @@ pub fn spawn(script: Option<&Path>, redeem_key: &str, kind: Spawn, mut opts: ser
     dispatch(script, opts)
 }
 
+/// A Theater Puppet command: its `theater_puppet_command` procedure's JSON
+/// (remote.rs in Theater-Puppet), files named next to the script made full
+/// paths. Puppet's answer, or {ok: false, error} when Puppet isn't loaded.
+pub fn puppet(script: Option<&Path>, mut val: serde_json::Value) -> serde_json::Value {
+    localize_paths(script, &mut val);
+    crate::obs_procs::call_proc_json("theater_puppet_command", &val.to_string())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({ "ok": false, "error": "Theater Puppet isn't loaded" }))
+}
+
 pub fn play_sound(script: Option<&Path>, sound: &str) {
     let mut sound = serde_json::Value::String(sound.to_string());
     localize_paths(script, &mut sound);
@@ -362,6 +372,8 @@ pub struct Picture {
     /// distance from Puppet's camera it's at, metres), hidden where the
     /// avatar is nearer. None: over everything.
     pub behind: Option<(String, f32)>,
+    /// Turned about its middle, degrees clockwise
+    pub angle: f32,
 }
 
 /// The pictures redeems draw, by their id (drawn in id order)
@@ -369,14 +381,14 @@ pub static PICTURES: std::sync::LazyLock<parking_lot::Mutex<std::collections::BT
     std::sync::LazyLock::new(Default::default);
 
 /// Shows (or moves) the picture `id`. False when its file isn't found.
-pub fn draw_picture(script: Option<&Path>, id: &str, picture: &str, x: f32, y: f32, w: f32, h: f32, behind: Option<(String, f32)>) -> bool {
+pub fn draw_picture(script: Option<&Path>, id: &str, picture: &str, x: f32, y: f32, w: f32, h: f32, angle: f32, behind: Option<(String, f32)>) -> bool {
     let mut path = serde_json::Value::String(picture.to_string());
     localize_paths(script, &mut path);
     let path = path.as_str().unwrap_or_default().to_string();
     let found = if Path::new(&path).is_file() { Some(std::path::PathBuf::from(&path)) } else { crate::paths::find_file(&path) };
     let Some(found) = found else { return false };
     let path = found.to_string_lossy().into_owned();
-    PICTURES.lock().insert(id.to_string(), Picture { path, x, y, w, h, behind });
+    PICTURES.lock().insert(id.to_string(), Picture { path, x, y, w, h, behind, angle });
     true
 }
 
@@ -396,15 +408,15 @@ mod tests {
     #[test]
     fn a_redeems_pictures_are_found_moved_and_removed() {
         let script = crate::paths::scripts_dir().join("milk_jar.rhai");
-        assert!(super::draw_picture(Some(&script), "t_front", "milk_jar/jar_front.png", 1.0, 2.0, 30.0, 40.0, None));
-        assert!(super::draw_picture(Some(&script), "t_back", "milk_jar/jar_back.png", 1.0, 2.0, 30.0, 40.0, Some((String::new(), 2.15))));
-        assert!(super::draw_picture(Some(&script), "t_front", "milk_jar/jar_front.png", 5.0, 6.0, 30.0, 40.0, None));
+        assert!(super::draw_picture(Some(&script), "t_front", "milk_jar/jar_front.png", 1.0, 2.0, 30.0, 40.0, 0.0, None));
+        assert!(super::draw_picture(Some(&script), "t_back", "milk_jar/jar_back.png", 1.0, 2.0, 30.0, 40.0, 0.0, Some((String::new(), 2.15))));
+        assert!(super::draw_picture(Some(&script), "t_front", "milk_jar/jar_front.png", 5.0, 6.0, 30.0, 40.0, 0.0, None));
         let over: Vec<_> = super::pictures(false).into_iter().filter(|p| p.path.ends_with("jar_front.png")).collect();
         assert_eq!(over.len(), 1);
         assert_eq!((over[0].x, over[0].y), (5.0, 6.0), "moved, not doubled");
         assert!(std::path::Path::new(&over[0].path).is_file());
         assert!(super::pictures(true).iter().any(|p| p.path.ends_with("jar_back.png") && p.behind == Some((String::new(), 2.15))));
-        assert!(!super::draw_picture(Some(&script), "t_none", "milk_jar/nothing.png", 0.0, 0.0, 1.0, 1.0, None));
+        assert!(!super::draw_picture(Some(&script), "t_none", "milk_jar/nothing.png", 0.0, 0.0, 1.0, 1.0, 0.0, None));
         super::remove_picture("t_front");
         super::remove_picture("t_back");
         assert!(!super::pictures(false).iter().any(|p| p.path.ends_with("jar_front.png")));

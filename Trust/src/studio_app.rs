@@ -102,6 +102,11 @@ pub struct RedeemConfig {
     /// `params.<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_params: Option<std::collections::BTreeMap<String, f64>>,
+    /// The rows of the lists the custom redeem script declares with `// @rows`
+    /// lines (script_lists), by list name: each row its columns' values. The
+    /// script finds a list in `params.<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_rows: Option<std::collections::BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +394,7 @@ impl Default for RedeemConfig {
             redeem_type: "image".to_string(),
             custom_redeem_script: None,
             script_params: None,
+            script_rows: None,
             target: Some("1".to_string()),
             action: Some("throwable".to_string()),
             collision: Some("bounce".to_string()),
@@ -1372,6 +1378,8 @@ pub enum FileDialogTarget {
     LuaEffectScript,
     CustomRedeemScript,
     WaterTexture,
+    /// A file for a row of a script's list (SCRIPT_ROW_PICK says which)
+    ScriptRow,
 }
 
 pub struct FileDialogResult {
@@ -1507,6 +1515,39 @@ pub fn save_redeem_to_disk(item: &mut RedeemItem) -> Result<(), String> {
     item.is_dirty = false;
     reload_global_redeems();
     Ok(())
+}
+
+/// The redeems' settings as last saved, and those whose differences were logged
+#[derive(Default)]
+struct RedeemsSaved {
+    settings: std::collections::HashMap<std::path::PathBuf, serde_json::Value>,
+    logged: std::collections::HashSet<std::path::PathBuf>,
+}
+
+/// After a frame of the editor: a redeem not marked modified is as saved
+/// (remembered); one marked modified whose settings are the saved ones again
+/// isn't modified. One that really differs logs which settings, once.
+fn settle_dirty(item: &mut RedeemItem, saved: &mut RedeemsSaved) {
+    let Ok(now) = serde_json::to_value(&item.config) else { return };
+    if !item.is_dirty {
+        saved.logged.remove(&item.path);
+        saved.settings.insert(item.path.clone(), now);
+        return;
+    }
+    let Some(before) = saved.settings.get(&item.path) else { return };
+    if *before == now {
+        item.is_dirty = false;
+        saved.logged.remove(&item.path);
+        return;
+    }
+    if saved.logged.insert(item.path.clone()) {
+        let empty = serde_json::Map::new();
+        let (a, b) = (before.as_object().unwrap_or(&empty), now.as_object().unwrap_or(&empty));
+        let mut keys: Vec<&String> = a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).collect();
+        keys.sort();
+        keys.dedup();
+        crate::obs_source::trust_log(&format!("[Trust Studio] Redeem '{}' modified: {:?}", item.config.name, keys));
+    }
 }
 
 /// Changes a saved redeem's file (and its .json/.rdm twin) with `change`,
@@ -1674,6 +1715,9 @@ pub struct StudioApp {
     event_rx: Option<crossbeam_channel::Receiver<crate::types::StreamEvent>>,
     pub active_tab: StudioActiveTab,
     pub redeems_list: Vec<RedeemItem>,
+    /// Each redeem's settings as last saved (or loaded): "Modified" only
+    /// while the editor's differ from them (settle_dirty)
+    redeems_saved: RedeemsSaved,
     pub selected_redeem_index: Option<usize>,
     pub redeem_search_filter: String,
     pub active_redeem_subtab: RedeemSubTab,
@@ -3535,6 +3579,7 @@ impl StudioApp {
             event_rx: Some(get_state().get_or_create_client_receiver(3)),
             active_tab: StudioActiveTab::SceneStudio,
             redeems_list: redeems,
+            redeems_saved: RedeemsSaved::default(),
             selected_redeem_index: sel_idx,
             redeem_search_filter: String::new(),
             active_redeem_subtab: RedeemSubTab::Physics,
@@ -3786,6 +3831,15 @@ impl eframe::App for StudioApp {
                             item.config.water_texture_path = Some(p_str.clone());
                             item.is_dirty = true;
                             self.redeem_editor_status = format!("Set water texture: {}", p_str);
+                        }
+                        FileDialogTarget::ScriptRow => {
+                            if let Some((list, row, column)) = SCRIPT_ROW_PICK.lock().unwrap().take() {
+                                if let Some(r) = item.config.script_rows.get_or_insert_with(Default::default).entry(list).or_default().get_mut(row) {
+                                    r.insert(column, serde_json::json!(p_str.clone()));
+                                    item.is_dirty = true;
+                                    self.redeem_editor_status = format!("Picked {}", p_str);
+                                }
+                            }
                         }
                         FileDialogTarget::LuaEffectScript | FileDialogTarget::CustomRedeemScript => {}
                     }
@@ -5553,6 +5607,9 @@ impl eframe::App for StudioApp {
             }
             StudioActiveTab::RedeemEditor => {
                 self.render_redeem_editor(ctx, cw, ch);
+                if let Some(item) = self.selected_redeem_index.and_then(|i| self.redeems_list.get_mut(i)) {
+                    settle_dirty(item, &mut self.redeems_saved);
+                }
             }
             StudioActiveTab::Scripts => {
                 self.render_scripts_tab(ctx);
@@ -5883,6 +5940,8 @@ impl StudioApp {
 
         // 2. Right Redeem Configuration Panel
         let mut save_clicked = false;
+        // A file to pick for a row of a script's list: (list, row, column, kind)
+        let mut row_pick: Option<(String, usize, String, String)> = None;
         let mut export_clicked = false;
         let mut copy_json_clicked = false;
         let mut test_launch_clicked = false;
@@ -6943,6 +7002,69 @@ impl StudioApp {
                                                     });
                                                 }
 
+                                                // The script's lists (its `// @rows` lines): a row each, added and removed here
+                                                for list in &info.lists {
+                                                    ui.add_space(4.0);
+                                                    ui.label(egui::RichText::new(format!("{}:", list.label)).strong());
+                                                    let mut changed = false;
+                                                    let rows = item.config.script_rows.get_or_insert_with(Default::default).entry(list.name.clone()).or_default();
+                                                    let mut remove = None;
+                                                    for (r, row) in rows.iter_mut().enumerate() {
+                                                        ui.horizontal(|ui| {
+                                                            for col in &list.columns {
+                                                                match col.kind.as_str() {
+                                                                    "image" | "sound" => {
+                                                                        let path = row.get(&col.name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                                        let file = std::path::Path::new(&path).file_name().map_or_else(|| format!("{}…", col.label), |n| n.to_string_lossy().into_owned());
+                                                                        let icon = if col.kind == "image" { "🖼" } else { "🔊" };
+                                                                        let hover = if path.is_empty() { format!("{}: pick a file", col.label) } else { format!("{}: {}", col.label, path) };
+                                                                        if ui.button(format!("{icon} {file}")).on_hover_text(hover).clicked() {
+                                                                            row_pick = Some((list.name.clone(), r, col.name.clone(), col.kind.clone()));
+                                                                        }
+                                                                        if !path.is_empty() && ui.small_button("✖").on_hover_text(format!("No {}", col.label)).clicked() {
+                                                                            row.remove(&col.name);
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                    "percent" | "number" => {
+                                                                        let percent = col.kind == "percent";
+                                                                        let mut v = row.get(&col.name).and_then(|v| v.as_f64()).unwrap_or(if percent { 100.0 } else { 0.0 });
+                                                                        ui.label(format!("{}:", col.label));
+                                                                        let drag = egui::DragValue::new(&mut v).speed(1.0);
+                                                                        let drag = if percent { drag.range(0.0..=100.0).suffix(" %") } else { drag };
+                                                                        if ui.add(drag).changed() {
+                                                                            row.insert(col.name.clone(), serde_json::json!(v));
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                    _ => {
+                                                                        let mut t = row.get(&col.name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                                        ui.label(format!("{}:", col.label));
+                                                                        if ui.add(egui::TextEdit::singleline(&mut t).desired_width(120.0)).changed() {
+                                                                            row.insert(col.name.clone(), serde_json::json!(t));
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if ui.small_button("🗑").on_hover_text("Remove this row").clicked() {
+                                                                remove = Some(r);
+                                                            }
+                                                        });
+                                                    }
+                                                    if let Some(r) = remove {
+                                                        rows.remove(r);
+                                                        changed = true;
+                                                    }
+                                                    if ui.button(format!("➕ Add to {}", list.label)).clicked() {
+                                                        rows.push(new_script_row(list));
+                                                        changed = true;
+                                                    }
+                                                    if changed {
+                                                        item.is_dirty = true;
+                                                    }
+                                                }
+
                                                 // What the Theater Shield blocks in it
                                                 if !info.threats.is_empty() {
                                                     let calls: Vec<String> = info.threats.iter().map(|t| format!("{} (line {})", t.call, t.line)).collect();
@@ -7620,6 +7742,18 @@ impl StudioApp {
             });
 
         // Handle Save
+        if let Some((list, row, column, kind)) = row_pick.take() {
+            *SCRIPT_ROW_PICK.lock().unwrap() = Some((list, row, column));
+            let tx = self.file_dialog_tx.clone();
+            let ctx_clone = ctx.clone();
+            std::thread::spawn(move || {
+                let filter = if kind == "sound" { "Sounds (*.mp3, *.wav, *.ogg) | *.mp3 *.wav *.ogg" } else { "Pictures (*.png, *.gif, *.jpg) | *.png *.gif *.jpg *.jpeg" };
+                if let Some(path) = pick_file_dialog(if kind == "sound" { "Pick a sound" } else { "Pick a picture" }, filter) {
+                    let _ = tx.send(FileDialogResult { target: FileDialogTarget::ScriptRow, path });
+                    ctx_clone.request_repaint();
+                }
+            });
+        }
         if save_clicked {
             if let Some(idx) = self.selected_redeem_index {
                 if let Some(item) = self.redeems_list.get_mut(idx) {
@@ -7947,10 +8081,69 @@ pub fn script_sliders(source: &str) -> Vec<ScriptSlider> {
         .collect()
 }
 
+/// A list of rows a custom redeem script declares for the redeem editor:
+/// `// @rows <name> <label…> | <column>:<kind> <label…> | …` (kinds: image,
+/// sound, percent, number, text), e.g.
+/// `// @rows foods Foods | picture:image Picture | sound:sound Sound | chance:percent Chance`.
+/// The script finds the rows in `params.<name>`: an array of maps, each
+/// column's value under its name (files as full paths, numbers as numbers).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptList {
+    pub name: String,
+    pub label: String,
+    pub columns: Vec<ScriptColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptColumn {
+    pub name: String,
+    pub kind: String,
+    pub label: String,
+}
+
+pub fn script_lists(source: &str) -> Vec<ScriptList> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("--").or_else(|| line.strip_prefix("//"))?.trim().strip_prefix("@rows")?;
+            if !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let mut parts = rest.split('|');
+            let mut head = parts.next()?.split_whitespace();
+            let name = head.next()?.to_string();
+            let label = head.collect::<Vec<_>>().join(" ");
+            let columns: Vec<ScriptColumn> = parts
+                .filter_map(|c| {
+                    let mut words = c.split_whitespace();
+                    let (col, kind) = words.next()?.split_once(':')?;
+                    let kind = kind.to_ascii_lowercase();
+                    if !matches!(kind.as_str(), "image" | "sound" | "percent" | "number" | "text") {
+                        return None;
+                    }
+                    let label = words.collect::<Vec<_>>().join(" ");
+                    Some(ScriptColumn { name: col.to_string(), label: if label.is_empty() { col.to_string() } else { label }, kind })
+                })
+                .collect();
+            (!columns.is_empty()).then(|| ScriptList { label: if label.is_empty() { name.clone() } else { label }, name, columns })
+        })
+        .collect()
+}
+
+/// A new row of `list`: its percentages at 100, the rest empty
+fn new_script_row(list: &ScriptList) -> serde_json::Map<String, serde_json::Value> {
+    list.columns.iter().filter(|c| c.kind == "percent").map(|c| (c.name.clone(), serde_json::json!(100.0))).collect()
+}
+
+/// A file picked for a list's row (the dialog answers later): the list, the row, the column
+static SCRIPT_ROW_PICK: std::sync::Mutex<Option<(String, usize, String)>> = std::sync::Mutex::new(None);
+
 /// What the redeem editor reads from a custom redeem script's text.
 #[derive(Clone, Default)]
 struct ScriptInfo {
     sliders: Vec<ScriptSlider>,
+    lists: Vec<ScriptList>,
     /// Calls the script makes that its sandbox blocks (lua_shield)
     threats: Vec<crate::lua_shield::LuaThreat>,
 }
@@ -7971,6 +8164,7 @@ fn script_info(path: &std::path::Path) -> ScriptInfo {
         let info = std::fs::read_to_string(path)
             .map(|s| ScriptInfo {
                 sliders: script_sliders(&s),
+                lists: script_lists(&s),
                 // Rhai has no files or programs to block
                 threats: if crate::custom_lua::is_rhai_script(&path.to_string_lossy()) { Vec::new() } else { crate::lua_shield::scan(&s) },
             })
@@ -7991,7 +8185,11 @@ fn add_dispatch_params(params: &mut serde_json::Value, dispatch: &serde_json::Va
         Some(serde_json::Value::Object(sliders)) => Some(sliders),
         _ => None,
     };
-    for (k, v) in v_map.iter().chain(sliders.into_iter().flatten()) {
+    let rows = match v_map.get("scriptRows") {
+        Some(serde_json::Value::Object(rows)) => Some(rows),
+        _ => None,
+    };
+    for (k, v) in v_map.iter().chain(sliders.into_iter().flatten()).chain(rows.into_iter().flatten()) {
         if !p_map.contains_key(k) {
             p_map.insert(k.clone(), v.clone());
         }
@@ -8672,6 +8870,31 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
     }
 
     #[test]
+    fn a_redeem_changed_back_is_not_modified() {
+        let mut item = RedeemItem {
+            filename: "x.json".into(),
+            path: std::path::PathBuf::from("x.json"),
+            config: RedeemConfig { name: "X".into(), ..RedeemConfig::default() },
+            is_dirty: false,
+            triggers_input: String::new(),
+        };
+        let mut saved = RedeemsSaved::default();
+        settle_dirty(&mut item, &mut saved);
+        // Marked modified, nothing different: not modified
+        item.is_dirty = true;
+        settle_dirty(&mut item, &mut saved);
+        assert!(!item.is_dirty);
+        // Really changed: modified, until it's changed back
+        item.config.name = "Y".into();
+        item.is_dirty = true;
+        settle_dirty(&mut item, &mut saved);
+        assert!(item.is_dirty);
+        item.config.name = "X".into();
+        settle_dirty(&mut item, &mut saved);
+        assert!(!item.is_dirty);
+    }
+
+    #[test]
     fn test_script_slider_values_reach_the_script_params() {
         let mut config = RedeemConfig::default();
         config.redeem_type = "custom".into();
@@ -8693,6 +8916,33 @@ local x = 1 -- @param after_code 1 0 5 Not a comment line
         let old: RedeemConfig = serde_json::from_str(r#"{"name":"Doom","type":"custom"}"#).unwrap();
         assert_eq!(old.script_params, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("scriptParams"));
+    }
+
+    #[test]
+    fn a_scripts_lists_reach_it_as_rows() {
+        let lists = script_lists("// @rows foods Foods to summon | picture:image Picture | sound:sound Sound | chance:percent Chance | bad:what X\n// @rows nothing Empty\nlet x = 1;");
+        assert_eq!(lists.len(), 1, "a list with no columns isn't one");
+        let foods = &lists[0];
+        assert_eq!((foods.name.as_str(), foods.label.as_str()), ("foods", "Foods to summon"));
+        let cols: Vec<(&str, &str, &str)> = foods.columns.iter().map(|c| (c.name.as_str(), c.kind.as_str(), c.label.as_str())).collect();
+        assert_eq!(cols, vec![("picture", "image", "Picture"), ("sound", "sound", "Sound"), ("chance", "percent", "Chance")]);
+        assert_eq!(new_script_row(foods).get("chance"), Some(&serde_json::json!(100.0)));
+
+        let mut config = RedeemConfig::default();
+        config.redeem_type = "custom".into();
+        let row: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({ "picture": "C:/f/cookie.gif", "sound": "C:/f/crunch.mp3", "chance": 25.0 })).unwrap();
+        config.script_rows = Some([("foods".to_string(), vec![row])].into());
+        let json = build_redeem_dispatch_json("summon_redeem.json", &config).unwrap();
+        let dispatch: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut params = serde_json::json!({});
+        add_dispatch_params(&mut params, &dispatch);
+        assert_eq!(params["foods"][0]["picture"], "C:/f/cookie.gif");
+        assert_eq!(params["foods"][0]["chance"], 25.0);
+        // Saved and read back; an old redeem has none
+        let back: RedeemConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.script_rows, config.script_rows);
+        let old: RedeemConfig = serde_json::from_str(r#"{"name":"Doom","type":"custom"}"#).unwrap();
+        assert!(old.script_rows.is_none() && !serde_json::to_string(&old).unwrap().contains("scriptRows"));
     }
 
     #[test]

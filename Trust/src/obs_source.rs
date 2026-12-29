@@ -5701,7 +5701,15 @@ unsafe fn draw_redeem_pictures(fns: &ObsGraphicsFns, behind: bool) {
         unsafe {
             (fns.gs_matrix_push)();
             if let Some(translate) = fns.gs_matrix_translate3f {
-                translate(pic.x, pic.y, 0.0);
+                match fns.gs_matrix_rotaa4f {
+                    // Turned about its middle
+                    Some(rotate) if pic.angle != 0.0 => {
+                        translate(pic.x + pic.w * 0.5, pic.y + pic.h * 0.5, 0.0);
+                        rotate(0.0, 0.0, 1.0, pic.angle.to_radians());
+                        translate(-pic.w * 0.5, -pic.h * 0.5, 0.0);
+                    }
+                    _ => translate(pic.x, pic.y, 0.0),
+                }
             }
             while (fns.gs_effect_loop)(effect, technique.as_ptr() as *const c_char) {
                 draw_sprite(tex, 0, pic.w as u32, pic.h as u32);
