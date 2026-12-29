@@ -6114,22 +6114,22 @@ unsafe extern "C" fn source_video_render(data: *mut c_void, effect: *mut c_void)
                 // The scene live in OBS. No lookup by name when there's none
                 // (OBS starting or closing): nothing to draw then, and a lookup
                 // here could freeze OBS (see the top of this function).
-                let scene_source = if let Some(get_cur) = scene_fns.obs_frontend_get_current_scene {
+                let current_source = if let Some(get_cur) = scene_fns.obs_frontend_get_current_scene {
                     unsafe { get_cur() }
                 } else {
                     std::ptr::null_mut()
                 };
+                let source_name = |source: *mut c_void| {
+                    let name_ptr = unsafe { (scene_fns.obs_source_get_name)(source) };
+                    if !name_ptr.is_null() {
+                        unsafe { std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().to_string() }
+                    } else {
+                        String::new()
+                    }
+                };
 
-                if !scene_source.is_null() {
-                    let cur_scene_name = {
-                        let name_ptr = unsafe { (scene_fns.obs_source_get_name)(scene_source) };
-                        if !name_ptr.is_null() {
-                            unsafe { std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().to_string() }
-                        } else {
-                            String::new()
-                        }
-                    };
-
+                if !current_source.is_null() {
+                    let cur_scene_name = source_name(current_source);
                     if !cur_scene_name.is_empty() {
                         let prev_sc = crate::state::get_state().studio_scene_name.read().clone();
                         if prev_sc != cur_scene_name {
@@ -6137,6 +6137,18 @@ unsafe extern "C" fn source_video_render(data: *mut c_void, effect: *mut c_void)
                             *crate::state::get_state().studio_scene_name.write() = cur_scene_name.clone();
                         }
                     }
+                }
+
+                // The scene the layer is in (its gate says which while OBS
+                // draws it), else OBS's current one. In a scene transition
+                // the current scene is already the next: drawn in the
+                // outgoing scene, the layer showed the next one and the
+                // transition had nothing to fade from (a cut).
+                let drawing = crate::render_gate::drawing_scene();
+                let scene_source = if drawing.is_null() { current_source } else { drawing };
+
+                if !scene_source.is_null() {
+                    let cur_scene_name = source_name(scene_source);
 
                     let scene = unsafe { (scene_fns.obs_scene_from_source)(scene_source) };
                     if !scene.is_null() {
@@ -6157,7 +6169,9 @@ unsafe extern "C" fn source_video_render(data: *mut c_void, effect: *mut c_void)
                             }
                         }
                     }
-                    unsafe { (scene_fns.obs_source_release)(scene_source); }
+                }
+                if !current_source.is_null() {
+                    unsafe { (scene_fns.obs_source_release)(current_source); }
                 }
             }
 

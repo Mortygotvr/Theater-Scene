@@ -14,13 +14,17 @@
 //! transition takes its source's picture once a frame, in OBS's copy (the
 //! first), so skipped there, Theater's pass had an empty picture to fade.
 //!
+//! The scene gate also tells the layer which scene it is drawn in, so the
+//! layer draws that one, not OBS's current scene: in a scene transition the
+//! outgoing scene keeps its own picture to fade from.
+//!
 //! Not while a scene transition plays, nor when the layer isn't a visible
 //! item of the scene itself: OBS draws everything then, as before. The pixel
 //! scan and the redeems only ever use Theater's pass.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -209,14 +213,29 @@ unsafe extern "C" fn scene_gate_tick(data: P, _seconds: f32) {
 unsafe extern "C" fn scene_gate_render(data: P, _effect: P) {
     let gate = unsafe { &*(data as *const Gate) };
     let Some(f) = fns() else { return };
+    let scene_source = unsafe { (f.filter_get_parent)(gate.context) };
+    // The layer draws this scene, the one it's in: during a scene transition
+    // OBS's current scene is already the next one
+    let outer = DRAWING_SCENE.swap(scene_source as usize, Ordering::Relaxed);
     if gate.active.load(Ordering::Relaxed) {
-        *IN_TRANSITION.lock() = unsafe { sources_in_transition(f, (f.filter_get_parent)(gate.context)) };
+        *IN_TRANSITION.lock() = unsafe { sources_in_transition(f, scene_source) };
         let before = SUPPRESS.swap(true, Ordering::Relaxed);
         unsafe { (f.skip_video_filter)(gate.context) };
         SUPPRESS.store(before, Ordering::Relaxed);
     } else {
         unsafe { (f.skip_video_filter)(gate.context) };
     }
+    DRAWING_SCENE.store(outer, Ordering::Relaxed);
+}
+
+/// The scene OBS is drawing, holding the layer (null outside a gated scene):
+/// set by its gate, on the render thread
+static DRAWING_SCENE: AtomicUsize = AtomicUsize::new(0);
+
+/// The scene the layer is drawn in, if its gate says so (no reference taken:
+/// valid while that scene draws)
+pub fn drawing_scene() -> P {
+    DRAWING_SCENE.load(Ordering::Relaxed) as P
 }
 
 unsafe extern "C" fn source_gate_render(data: P, _effect: P) {
