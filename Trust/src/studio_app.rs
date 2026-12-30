@@ -5028,17 +5028,25 @@ impl eframe::App for StudioApp {
                         let need_load = !self.mask_textures.contains_key(&src.name) || (tex.frame_id > 0 && tex.frame_id != last_id);
                         if need_load && tex.width > 0 && tex.height > 0 && !tex.rgba.is_empty() {
                             let src_color = color_for_source_name(&src.name);
+                            // A Theater Puppet's Characters: each its own mask, its own colour
+                            let masks = state.masks.read();
+                            let own: Vec<(Color32, &crate::tracker::CollisionMask)> = crate::puppet_parts::characters_in(&src.name)
+                                .iter()
+                                .filter_map(|c| masks.get(c).filter(|m| m.width == tex.width && m.height == tex.height).map(|m| (color_for_source_name(c), m)))
+                                .collect();
                             let mut mask_rgba = vec![0u8; (tex.width * tex.height * 4) as usize];
                             for (idx, chunk) in tex.rgba.chunks_exact(4).enumerate() {
                                 let a = chunk[3];
                                 let dst_idx = idx * 4;
                                 if a > 15 {
-                                    mask_rgba[dst_idx] = src_color.r();
-                                    mask_rgba[dst_idx + 1] = src_color.g();
-                                    mask_rgba[dst_idx + 2] = src_color.b();
+                                    let color = own.iter().find(|(_, m)| m.mask.get(idx).copied().unwrap_or(false)).map_or(src_color, |(c, _)| *c);
+                                    mask_rgba[dst_idx] = color.r();
+                                    mask_rgba[dst_idx + 1] = color.g();
+                                    mask_rgba[dst_idx + 2] = color.b();
                                     mask_rgba[dst_idx + 3] = 160;  // Semi-transparent
                                 }
                             }
+                            drop(masks);
                             let color_img = egui::ColorImage::from_rgba_unmultiplied(
                                 [tex.width as usize, tex.height as usize],
                                 &mask_rgba,
@@ -5130,109 +5138,117 @@ impl eframe::App for StudioApp {
                         painter.add(egui::Shape::mesh(mesh));
                     }
 
-                    // Compute calculated hitbox 3D corners and center of mass reticle
-                    let hitboxes = state.hitboxes.read();
-                    let hb_opt = hitboxes.get(&src.name).copied();
-                    drop(hitboxes);
-                    // The reticle marks the mask's center of mass — the point effects aim at
-                    let mask_local_center = state.masks.read().get(&src.name).and_then(|m| m.local_center);
+                    // The source's hitbox, and each of its Puppet Characters' (their own masks)
+                    let characters = crate::puppet_parts::characters_in(&src.name);
+                    for hb_name in std::iter::once(src.name.clone()).chain(characters) {
+                        // Compute calculated hitbox 3D corners and center of mass reticle
+                        let hitboxes = state.hitboxes.read();
+                        let hb_opt = hitboxes.get(&hb_name).copied();
+                        drop(hitboxes);
+                        // The reticle marks the mask's center of mass — the point effects aim at
+                        let mask_local_center = state.masks.read().get(&hb_name).and_then(|m| m.local_center);
 
-                    let (h_lx0, h_lx1, h_ly0, h_ly1, reticle_lx, reticle_ly) = if let Some(ref hb) = hb_opt {
-                        if hb.active && hb.local_width > 0.0 && hb.local_height > 0.0 {
-                            let (tex_w, tex_h) = {
-                                let textures = state.target_textures.read();
-                                textures.get(&src.name).map(|t| (t.width as f32, t.height as f32)).unwrap_or((src.width, src.height))
-                            };
-                            let tw = tex_w.max(1.0);
-                            let th = tex_h.max(1.0);
-                            let u0 = hb.local_x / tw;
-                            let u1 = (hb.local_x + hb.local_width) / tw;
-                            let v0 = hb.local_y / th;
-                            let v1 = (hb.local_y + hb.local_height) / th;
-                            let (uc, vc) = mask_local_center
-                                .map(|(cx, cy)| (cx / tw, cy / th))
-                                .unwrap_or(((u0 + u1) * 0.5, (v0 + v1) * 0.5));
-                            (
-                                (u0 - 0.5) * mesh_w,
-                                (u1 - 0.5) * mesh_w,
-                                (v0 - 0.5) * mesh_h,
-                                (v1 - 0.5) * mesh_h,
-                                (uc - 0.5) * mesh_w,
-                                (vc - 0.5) * mesh_h,
-                            )
+                        let (h_lx0, h_lx1, h_ly0, h_ly1, reticle_lx, reticle_ly) = if let Some(ref hb) = hb_opt {
+                            if hb.active && hb.local_width > 0.0 && hb.local_height > 0.0 {
+                                let (tex_w, tex_h) = {
+                                    let textures = state.target_textures.read();
+                                    textures.get(&src.name).map(|t| (t.width as f32, t.height as f32)).unwrap_or((src.width, src.height))
+                                };
+                                let tw = tex_w.max(1.0);
+                                let th = tex_h.max(1.0);
+                                let u0 = hb.local_x / tw;
+                                let u1 = (hb.local_x + hb.local_width) / tw;
+                                let v0 = hb.local_y / th;
+                                let v1 = (hb.local_y + hb.local_height) / th;
+                                let (uc, vc) = mask_local_center
+                                    .map(|(cx, cy)| (cx / tw, cy / th))
+                                    .unwrap_or(((u0 + u1) * 0.5, (v0 + v1) * 0.5));
+                                (
+                                    (u0 - 0.5) * mesh_w,
+                                    (u1 - 0.5) * mesh_w,
+                                    (v0 - 0.5) * mesh_h,
+                                    (v1 - 0.5) * mesh_h,
+                                    (uc - 0.5) * mesh_w,
+                                    (vc - 0.5) * mesh_h,
+                                )
+                            } else {
+                                (-mesh_w / 2.0, mesh_w / 2.0, -mesh_h / 2.0, mesh_h / 2.0, 0.0, 0.0)
+                            }
                         } else {
                             (-mesh_w / 2.0, mesh_w / 2.0, -mesh_h / 2.0, mesh_h / 2.0, 0.0, 0.0)
+                        };
+
+                        let hc0 = project_3d_point(h_lx0, h_ly0, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
+                        let hc1 = project_3d_point(h_lx1, h_ly0, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
+                        let hc2 = project_3d_point(h_lx1, h_ly1, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
+                        let hc3 = project_3d_point(h_lx0, h_ly1, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
+                        let reticle_pos = project_3d_point(reticle_lx, reticle_ly, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
+
+                        // Draw calculated hitbox bounds
+                        let hb_stroke = Stroke::new(
+                            1.2,
+                            if is_sel {
+                                Color32::from_rgb(251, 191, 36)
+                            } else {
+                                let c = color_for_source_name(&hb_name);
+                                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 200)
+                            },
+                        );
+                        painter.line_segment([hc0, hc1], hb_stroke);
+                        painter.line_segment([hc1, hc2], hb_stroke);
+                        painter.line_segment([hc2, hc3], hb_stroke);
+                        painter.line_segment([hc3, hc0], hb_stroke);
+
+                        // High-visibility 3D corner brackets around calculated hitbox
+                        let bracket_col = if is_sel { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(125, 211, 252) };
+                        let bw = 2.5;
+                        let clen = 16.0f32;
+
+                        let seg_01 = hc1 - hc0;
+                        let seg_03 = hc3 - hc0;
+                        let len_01 = seg_01.length().max(1e-4);
+                        let len_03 = seg_03.length().max(1e-4);
+                        let arm_01 = (seg_01 / len_01) * clen.min(len_01 * 0.4);
+                        let arm_03 = (seg_03 / len_03) * clen.min(len_03 * 0.4);
+                        painter.line_segment([hc0, hc0 + arm_01], Stroke::new(bw, bracket_col));
+                        painter.line_segment([hc0, hc0 + arm_03], Stroke::new(bw, bracket_col));
+
+                        let seg_10 = hc0 - hc1;
+                        let seg_12 = hc2 - hc1;
+                        let len_10 = seg_10.length().max(1e-4);
+                        let len_12 = seg_12.length().max(1e-4);
+                        let arm_10 = (seg_10 / len_10) * clen.min(len_10 * 0.4);
+                        let arm_12 = (seg_12 / len_12) * clen.min(len_12 * 0.4);
+                        painter.line_segment([hc1, hc1 + arm_10], Stroke::new(bw, bracket_col));
+                        painter.line_segment([hc1, hc1 + arm_12], Stroke::new(bw, bracket_col));
+
+                        let seg_21 = hc1 - hc2;
+                        let seg_23 = hc3 - hc2;
+                        let len_21 = seg_21.length().max(1e-4);
+                        let len_23 = seg_23.length().max(1e-4);
+                        let arm_21 = (seg_21 / len_21) * clen.min(len_21 * 0.4);
+                        let arm_23 = (seg_23 / len_23) * clen.min(len_23 * 0.4);
+                        painter.line_segment([hc2, hc2 + arm_21], Stroke::new(bw, bracket_col));
+                        painter.line_segment([hc2, hc2 + arm_23], Stroke::new(bw, bracket_col));
+
+                        let seg_32 = hc2 - hc3;
+                        let seg_30 = hc0 - hc3;
+                        let len_32 = seg_32.length().max(1e-4);
+                        let len_30 = seg_30.length().max(1e-4);
+                        let arm_32 = (seg_32 / len_32) * clen.min(len_32 * 0.4);
+                        let arm_30 = (seg_30 / len_30) * clen.min(len_30 * 0.4);
+                        painter.line_segment([hc3, hc3 + arm_32], Stroke::new(bw, bracket_col));
+                        painter.line_segment([hc3, hc3 + arm_30], Stroke::new(bw, bracket_col));
+
+                        // Center reticle
+                        painter.circle_filled(reticle_pos, 3.0, bracket_col);
+                        painter.line_segment([Pos2::new(reticle_pos.x - 7.0, reticle_pos.y), Pos2::new(reticle_pos.x + 7.0, reticle_pos.y)], Stroke::new(1.0, bracket_col));
+                        painter.line_segment([Pos2::new(reticle_pos.x, reticle_pos.y - 7.0), Pos2::new(reticle_pos.x, reticle_pos.y + 7.0)], Stroke::new(1.0, bracket_col));
+                        // (a Character's named at its aim point)
+                        if hb_name != src.name {
+                            painter.text(reticle_pos + egui::vec2(9.0, -9.0), egui::Align2::LEFT_BOTTOM, &hb_name, egui::FontId::proportional(11.0), color_for_source_name(&hb_name));
                         }
-                    } else {
-                        (-mesh_w / 2.0, mesh_w / 2.0, -mesh_h / 2.0, mesh_h / 2.0, 0.0, 0.0)
-                    };
-
-                    let hc0 = project_3d_point(h_lx0, h_ly0, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
-                    let hc1 = project_3d_point(h_lx1, h_ly0, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
-                    let hc2 = project_3d_point(h_lx1, h_ly1, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
-                    let hc3 = project_3d_point(h_lx0, h_ly1, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
-                    let reticle_pos = project_3d_point(reticle_lx, reticle_ly, scx, scy, mesh_roll, mesh_pitch, mesh_yaw, preview_d);
-
-                    // Draw calculated hitbox bounds
-                    let hb_stroke = Stroke::new(
-                        1.2,
-                        if is_sel {
-                            Color32::from_rgb(251, 191, 36)
-                        } else {
-                            let c = color_for_source_name(&src.name);
-                            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 200)
-                        },
-                    );
-                    painter.line_segment([hc0, hc1], hb_stroke);
-                    painter.line_segment([hc1, hc2], hb_stroke);
-                    painter.line_segment([hc2, hc3], hb_stroke);
-                    painter.line_segment([hc3, hc0], hb_stroke);
-
-                    // High-visibility 3D corner brackets around calculated hitbox
-                    let bracket_col = if is_sel { Color32::from_rgb(251, 191, 36) } else { Color32::from_rgb(125, 211, 252) };
-                    let bw = 2.5;
-                    let clen = 16.0f32;
-
-                    let seg_01 = hc1 - hc0;
-                    let seg_03 = hc3 - hc0;
-                    let len_01 = seg_01.length().max(1e-4);
-                    let len_03 = seg_03.length().max(1e-4);
-                    let arm_01 = (seg_01 / len_01) * clen.min(len_01 * 0.4);
-                    let arm_03 = (seg_03 / len_03) * clen.min(len_03 * 0.4);
-                    painter.line_segment([hc0, hc0 + arm_01], Stroke::new(bw, bracket_col));
-                    painter.line_segment([hc0, hc0 + arm_03], Stroke::new(bw, bracket_col));
-
-                    let seg_10 = hc0 - hc1;
-                    let seg_12 = hc2 - hc1;
-                    let len_10 = seg_10.length().max(1e-4);
-                    let len_12 = seg_12.length().max(1e-4);
-                    let arm_10 = (seg_10 / len_10) * clen.min(len_10 * 0.4);
-                    let arm_12 = (seg_12 / len_12) * clen.min(len_12 * 0.4);
-                    painter.line_segment([hc1, hc1 + arm_10], Stroke::new(bw, bracket_col));
-                    painter.line_segment([hc1, hc1 + arm_12], Stroke::new(bw, bracket_col));
-
-                    let seg_21 = hc1 - hc2;
-                    let seg_23 = hc3 - hc2;
-                    let len_21 = seg_21.length().max(1e-4);
-                    let len_23 = seg_23.length().max(1e-4);
-                    let arm_21 = (seg_21 / len_21) * clen.min(len_21 * 0.4);
-                    let arm_23 = (seg_23 / len_23) * clen.min(len_23 * 0.4);
-                    painter.line_segment([hc2, hc2 + arm_21], Stroke::new(bw, bracket_col));
-                    painter.line_segment([hc2, hc2 + arm_23], Stroke::new(bw, bracket_col));
-
-                    let seg_32 = hc2 - hc3;
-                    let seg_30 = hc0 - hc3;
-                    let len_32 = seg_32.length().max(1e-4);
-                    let len_30 = seg_30.length().max(1e-4);
-                    let arm_32 = (seg_32 / len_32) * clen.min(len_32 * 0.4);
-                    let arm_30 = (seg_30 / len_30) * clen.min(len_30 * 0.4);
-                    painter.line_segment([hc3, hc3 + arm_32], Stroke::new(bw, bracket_col));
-                    painter.line_segment([hc3, hc3 + arm_30], Stroke::new(bw, bracket_col));
-
-                    // Center reticle
-                    painter.circle_filled(reticle_pos, 3.0, bracket_col);
-                    painter.line_segment([Pos2::new(reticle_pos.x - 7.0, reticle_pos.y), Pos2::new(reticle_pos.x + 7.0, reticle_pos.y)], Stroke::new(1.0, bracket_col));
-                    painter.line_segment([Pos2::new(reticle_pos.x, reticle_pos.y - 7.0), Pos2::new(reticle_pos.x, reticle_pos.y + 7.0)], Stroke::new(1.0, bracket_col));
+                    }
                 }
 
                 let stroke_color = if !src.is_visible {
