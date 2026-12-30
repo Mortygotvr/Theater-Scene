@@ -413,9 +413,12 @@ impl TargetFrame {
     /// a Studio source with a size, or the source list is busy — this runs
     /// inside the physics step, hence try_read (see the PixelDrip note below).
     pub fn find(target: &str, tracked: Option<&str>) -> Option<Self> {
-        // A Theater Puppet body part ("Avatar:head") is in its source's frame
-        let target = crate::puppet_parts::split_named(target).0;
-        let tracked = tracked.map(|name| crate::puppet_parts::split_named(name).0);
+        // A Theater Puppet body part ("Avatar:head") is in its source's
+        // frame; a Puppet Character in its Puppet's
+        let host = crate::puppet_parts::host_of(target);
+        let target = host.as_deref().unwrap_or(crate::puppet_parts::split_named(target).0);
+        let tracked_host = tracked.and_then(crate::puppet_parts::host_of);
+        let tracked = tracked_host.as_deref().or(tracked.map(|name| crate::puppet_parts::split_named(name).0));
         let sources = crate::state::get_state().studio_sources.try_read()?;
         let src = tracked
             .and_then(|name| sources.iter().find(|s| s.name == name))

@@ -181,6 +181,7 @@ pub fn call_proc_json(name: &str, args: &str) -> Option<String> {
 
 const PUPPET_PARTS: &CStr = c"theater_puppet_parts";
 const PUPPET_PART_AT: &CStr = c"theater_puppet_part_at";
+const PUPPET_FIGURES: &CStr = c"theater_puppet_figures";
 const PUPPET_POINTS: &CStr = c"theater_puppet_points";
 const PUPPET_DEPTH: &CStr = c"theater_puppet_depth";
 
@@ -220,6 +221,22 @@ pub fn puppet_parts(source: &str) -> Option<String> {
     let mut cd = Calldata { stack: std::ptr::null_mut(), size: 0, capacity: 0, fixed: false };
     set_string(obs, &mut cd, c"source", source);
     let called = unsafe { (obs.proc_handler_call)(obs.proc_handler, PUPPET_PARTS.as_ptr(), &mut cd) };
+    let json = called.then(|| get_string(obs, &mut cd, c"json"));
+    if !cd.stack.is_null() {
+        unsafe { (obs.bfree)(cd.stack as *mut c_void) };
+    }
+    json.filter(|j| j.len() > 2)
+}
+
+/// Theater Puppet's `theater_puppet_figures` for the Puppet source `source`:
+/// the Characters drawn in its picture and whose each pixel is, as JSON
+/// (puppet_parts::Figures). None without Theater Puppet, or for a source
+/// that isn't a Puppet.
+pub fn puppet_figures(source: &str) -> Option<String> {
+    let obs = obs()?;
+    let mut cd = Calldata { stack: std::ptr::null_mut(), size: 0, capacity: 0, fixed: false };
+    set_string(obs, &mut cd, c"source", source);
+    let called = unsafe { (obs.proc_handler_call)(obs.proc_handler, PUPPET_FIGURES.as_ptr(), &mut cd) };
     let json = called.then(|| get_string(obs, &mut cd, c"json"));
     if !cd.stack.is_null() {
         unsafe { (obs.bfree)(cd.stack as *mut c_void) };

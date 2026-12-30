@@ -328,15 +328,29 @@ pub fn scan_rgba_with_3d_transform(
     yaw: f32,
     config: &TrackingConfig,
 ) -> (Hitbox, CollisionMask, Vec<Point2D>) {
-    let mut min_x = width;
-    let mut max_x = 0;
-    let mut min_y = height;
-    let mut max_y = 0;
-    let mut sum_x: u64 = 0;
-    let mut sum_y: u64 = 0;
-    let mut count: u32 = 0;
+    scan_rgba_split(data, width, height, stride, transform, pitch, yaw, config, 1, |_, _| 0).pop().unwrap()
+}
 
-    let mut collision_mask = CollisionMask::new_3d(width, height, *transform, pitch, yaw);
+/// The scan of `scan_rgba_with_3d_transform`, its solid pixels shared out
+/// among `figures` masks: `figure_at(x, y)` says whose each pixel is (0 to
+/// figures - 1). One hitbox, mask and pixel grid each, in one pass. A
+/// Theater Puppet with Characters in its picture (puppet_parts::Figures).
+pub fn scan_rgba_split(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    transform: &SourceTransform,
+    pitch: f32,
+    yaw: f32,
+    config: &TrackingConfig,
+    figures: usize,
+    figure_at: impl Fn(u32, u32) -> usize,
+) -> Vec<(Hitbox, CollisionMask, Vec<Point2D>)> {
+    let figures = figures.max(1);
+    // Each figure's min x, max x, min y, max y, sum x, sum y, count
+    let mut stats = vec![(width, 0u32, height, 0u32, 0u64, 0u64, 0u32); figures];
+    let mut masks: Vec<CollisionMask> = (0..figures).map(|_| CollisionMask::new_3d(width, height, *transform, pitch, yaw)).collect();
 
     // Effective dimensions and center of rotation
     let eff_w = (width.saturating_sub(transform.crop_left + transform.crop_right)) as f32 * transform.scale_x;
@@ -362,20 +376,26 @@ pub fn scan_rgba_with_3d_transform(
                 let a = data[idx + 3];
 
                 if matches_pixel(r, g, b, a, config) {
-                    collision_mask.set_solid_local(x, y, true);
-                    if x < min_x { min_x = x; }
-                    if x > max_x { max_x = x; }
-                    if y < min_y { min_y = y; }
-                    if y > max_y { max_y = y; }
+                    let f = figure_at(x, y).min(figures - 1);
+                    masks[f].set_solid_local(x, y, true);
+                    let s = &mut stats[f];
+                    if x < s.0 { s.0 = x; }
+                    if x > s.1 { s.1 = x; }
+                    if y < s.2 { s.2 = y; }
+                    if y > s.3 { s.3 = y; }
 
-                    sum_x += x as u64;
-                    sum_y += y as u64;
-                    count += 1;
+                    s.4 += x as u64;
+                    s.5 += y as u64;
+                    s.6 += 1;
                 }
             }
         }
     }
 
+    masks
+        .into_iter()
+        .zip(stats)
+        .map(|(mut collision_mask, (min_x, max_x, min_y, max_y, sum_x, sum_y, count))| {
     if count > 0 && max_x >= min_x && max_y >= min_y {
         let local_w = (max_x - min_x + 1) as f32;
         let local_h = (max_y - min_y + 1) as f32;
@@ -460,6 +480,8 @@ pub fn scan_rgba_with_3d_transform(
     } else {
         (Hitbox::default(), collision_mask, Vec::new())
     }
+        })
+        .collect()
 }
 
 /// Re-derives a hitbox's world envelope and center of mass from its mask's

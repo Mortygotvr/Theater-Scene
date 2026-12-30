@@ -12,6 +12,13 @@
 //! puppet_part_at) in its source's own pixels; the target's collision mask
 //! turns them into canvas points and back. Every hit is announced on the
 //! `theater_scene_impact` signal, with the part for a Puppet source.
+//!
+//! A Puppet Character (an avatar Puppet draws in a Puppet's picture: a
+//! friend…) is a target of its own, by its source's name, with its own mask:
+//! the Puppet's scan shares its pixels out by whose they are (Figures, from
+//! obs_procs::puppet_figures), so the Puppet's mask is only its own avatar
+//! and each Character's only that Character. Its parts are as a Puppet's
+//! (`Friend:head`); it moves with its Puppet's scene item (host_of).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -54,6 +61,10 @@ pub fn refresh_hitboxes() {
     let mut found: Vec<(String, Vec<(&'static str, (f32, f32))>)> = Vec::new();
     for (name, w, h, t, pitch, yaw) in placed {
         let Some(parts) = parts_of(&name) else { continue };
+        // A Puppet's Characters (each gets its own mask at its next scan)
+        if !parts.character {
+            refresh_figures(&name);
+        }
         let points = PARTS
             .iter()
             .filter_map(|&part| {
@@ -75,6 +86,101 @@ pub fn refresh_hitboxes() {
             hitboxes.insert(with_part(&name, Some(part)), hb);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Puppet Characters: each its own mask
+
+/// Whose each pixel of a Puppet's picture is: its own avatar, or one of the
+/// Characters drawn in it (theater_puppet_figures)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    /// The Characters' source names: figure 1, 2…
+    pub characters: Vec<String>,
+    map_width: u32,
+    map_height: u32,
+    /// A byte a pixel of the map, rows from the top: 0 nothing drawn, 255
+    /// the avatar, k `characters[k - 1]`
+    figure: Vec<u8>,
+}
+
+impl Figures {
+    pub fn parse(json: &str) -> Option<Figures> {
+        use base64::prelude::*;
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let characters: Vec<String> = v.get("characters")?.as_array()?.iter().filter_map(|c| c.as_str().map(String::from)).collect();
+        let (map_width, map_height) = (v.get("map_width")?.as_u64()? as u32, v.get("map_height")?.as_u64()? as u32);
+        let figure = BASE64_STANDARD.decode(v.get("figure")?.as_str()?).ok()?;
+        (figure.len() == (map_width * map_height) as usize).then_some(Figures { characters, map_width, map_height, figure })
+    }
+
+    /// Whose the pixel (x, y) of a `width` x `height` picture of the
+    /// Puppet is: 0 the Puppet, k the Character `characters[k - 1]`. A pixel
+    /// the map has nothing at (blended hair, the edge of the smaller map) is
+    /// the figure next to it.
+    pub fn figure_at(&self, x: u32, y: u32, width: u32, height: u32) -> usize {
+        let (w, h) = (self.map_width as i64, self.map_height as i64);
+        let mx = (x as i64 * w / width.max(1) as i64).clamp(0, w - 1);
+        let my = (y as i64 * h / height.max(1) as i64).clamp(0, h - 1);
+        let at = |x: i64, y: i64| if x < 0 || y < 0 || x >= w || y >= h { 0 } else { self.figure[(y * w + x) as usize] };
+        let mut v = at(mx, my);
+        if v == 0 {
+            v = [(0, -1), (-1, 0), (1, 0), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)].iter().map(|(dx, dy)| at(mx + dx, my + dy)).find(|&v| v != 0).unwrap_or(0);
+        }
+        if v == 255 || v as usize > self.characters.len() { 0 } else { v as usize }
+    }
+}
+
+/// Each Puppet's Figures, while Characters are drawn in it (refresh_hitboxes)
+static FIGURES: Mutex<Option<HashMap<String, std::sync::Arc<Figures>>>> = Mutex::new(None);
+/// Each Character with a mask: its Puppet
+static HOSTS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Asks Puppet `source` again whose its pixels are
+fn refresh_figures(source: &str) {
+    let found = crate::obs_procs::puppet_figures(source).and_then(|j| Figures::parse(&j)).filter(|f| !f.characters.is_empty());
+    let mut all = FIGURES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    match found {
+        Some(f) => {
+            all.insert(source.to_string(), std::sync::Arc::new(f));
+        }
+        None => {
+            all.remove(source);
+        }
+    }
+}
+
+/// The Figures of the Puppet `source`, for its scan (none: no Character in
+/// it, or not a Puppet). Never waits (the render thread scans).
+pub fn figures_for_scan(source: &str) -> Option<std::sync::Arc<Figures>> {
+    FIGURES.try_lock().ok()?.as_ref()?.get(source).cloned()
+}
+
+/// The Puppet `puppet`'s scan gave masks to `characters`: the Characters
+/// that had one from it before and no longer do, whose masks go
+pub fn note_characters(puppet: &str, characters: &[String]) -> Vec<String> {
+    let mut hosts = HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    let hosts = hosts.get_or_insert_with(HashMap::new);
+    let gone: Vec<String> = hosts.iter().filter(|(c, h)| *h == puppet && !characters.contains(c)).map(|(c, _)| c.clone()).collect();
+    for c in &gone {
+        hosts.remove(c);
+    }
+    for c in characters {
+        hosts.insert(c.clone(), puppet.to_string());
+    }
+    gone
+}
+
+/// The Characters drawn in the Puppet `puppet` now (targets of their own)
+pub fn characters_in(puppet: &str) -> Vec<String> {
+    FIGURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|all| all.get(puppet)).map(|f| f.characters.clone()).unwrap_or_default()
+}
+
+/// The Puppet a Character target is drawn in (its scene item is the
+/// Puppet's); None for anything else
+pub fn host_of(target: &str) -> Option<String> {
+    HOSTS.try_lock().ok()?.as_ref()?.get(split_named(target).0).cloned()
 }
 
 /// `Puppet:head` -> ("Puppet", Some("head")); `head` -> ("1", Some("head"))
@@ -146,6 +252,8 @@ struct Parts {
     width: f32,
     height: f32,
     centres: HashMap<String, (f32, f32)>,
+    /// A Puppet Character's (its parts in its Puppet's picture)
+    character: bool,
 }
 
 fn parse(json: &str) -> Option<Parts> {
@@ -157,7 +265,7 @@ fn parse(json: &str) -> Option<Parts> {
         .iter()
         .filter_map(|(name, b)| Some((name.clone(), (f(b, "cx")?, f(b, "cy")?))))
         .collect();
-    Some(Parts { width: f(&v, "width")?, height: f(&v, "height")?, centres })
+    Some(Parts { width: f(&v, "width")?, height: f(&v, "height")?, centres, character: v.get("in").is_some() })
 }
 
 static CACHE: Mutex<Option<HashMap<String, (Instant, Option<Parts>)>>> = Mutex::new(None);
@@ -227,6 +335,41 @@ pub fn report_hit(target: &str, slots: &HashMap<usize, String>, masks: &HashMap<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_gets_its_own_mask() {
+        use base64::prelude::*;
+        // A 4x2 map of an 8x4 Puppet: its avatar on the left (255), the
+        // Character "Friend" (1) on the right, nothing in the middle column
+        let map = [255u8, 0, 0, 1, 255, 0, 0, 1];
+        let json = serde_json::json!({ "source": "P", "width": 8, "height": 4, "map_width": 4, "map_height": 2, "characters": ["Friend"], "figure": BASE64_STANDARD.encode(map) }).to_string();
+        let f = Figures::parse(&json).unwrap();
+        assert_eq!(f.characters, vec!["Friend".to_string()]);
+        // Whose each pixel is; an empty map pixel takes the figure next to it
+        assert_eq!(f.figure_at(0, 0, 8, 4), 0);
+        assert_eq!(f.figure_at(7, 3, 8, 4), 1);
+        assert_eq!(f.figure_at(2, 0, 8, 4), 0);
+        assert_eq!(f.figure_at(5, 0, 8, 4), 1);
+        // A whole opaque 8x4 picture: the Puppet's mask is only its own side
+        let rgba = vec![255u8; 8 * 4 * 4];
+        let t = crate::types::SourceTransform { pos_x: 0.0, pos_y: 0.0, scale_x: 1.0, scale_y: 1.0, rot_deg: 0.0, crop_left: 0, crop_top: 0, crop_right: 0, crop_bottom: 0 };
+        let config = crate::types::TrackingConfig::default();
+        let out = crate::tracker::scan_rgba_split(&rgba, 8, 4, 32, &t, 0.0, 0.0, &config, 2, |x, y| f.figure_at(x, y, 8, 4));
+        assert_eq!(out.len(), 2);
+        let (own, friend) = (&out[0], &out[1]);
+        assert!(own.1.is_solid_local(0, 0) && !own.1.is_solid_local(7, 0));
+        assert!(friend.1.is_solid_local(7, 0) && !friend.1.is_solid_local(0, 0));
+        assert_eq!(own.0.mass + friend.0.mass, 32);
+        assert!(friend.0.active && friend.0.world_center_x > own.0.world_center_x);
+        // The same as the plain scan with one figure
+        let whole = crate::tracker::scan_rgba_with_3d_transform(&rgba, 8, 4, 32, &t, 0.0, 0.0, &config);
+        assert_eq!(whole.0.mass, 32);
+        // A Character that stops being drawn loses its mask, once
+        assert!(note_characters("P", &["Friend".to_string()]).is_empty());
+        assert_eq!(host_of("Friend:head").as_deref(), Some("P"));
+        assert_eq!(note_characters("P", &[]), vec!["Friend".to_string()]);
+        assert_eq!(host_of("Friend"), None);
+    }
 
     #[test]
     fn targets_name_parts() {

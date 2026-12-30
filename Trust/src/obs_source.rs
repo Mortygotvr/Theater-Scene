@@ -7170,21 +7170,35 @@ pub fn scan_target_source_layer(
         .try_read()
         .and_then(|s| s.iter().find(|s| s.name == name).map(|s| s.mask_config(config)));
     let config = own.as_ref().unwrap_or(config);
-    let (hitbox, mask, pixel_grid) = crate::tracker::scan_rgba_with_3d_transform(
-        layer_rgba,
-        width,
-        height,
-        stride,
-        transform,
-        pitch,
-        yaw,
-        config,
-    );
+    // A Theater Puppet with Characters in its picture: its pixels shared out,
+    // its own avatar's mask under its name and each Character's under the
+    // Character's (puppet_parts::Figures)
+    let figures = crate::puppet_parts::figures_for_scan(name);
+    let characters: &[String] = figures.as_ref().map_or(&[], |f| &f.characters);
+    let mut scanned = crate::tracker::scan_rgba_split(layer_rgba, width, height, stride, transform, pitch, yaw, config, 1 + characters.len(), |x, y| {
+        figures.as_ref().map_or(0, |f| f.figure_at(x, y, width, height))
+    })
+    .into_iter();
+    let (hitbox, mask, pixel_grid) = scanned.next().unwrap();
+    let gone = crate::puppet_parts::note_characters(name, characters);
 
     let state = crate::state::get_state();
-    state.hitboxes.write().insert(name.to_string(), hitbox);
-    state.masks.write().insert(name.to_string(), mask);
-    state.pixel_grids.write().insert(name.to_string(), pixel_grid);
+    {
+        let (mut hitboxes, mut masks, mut grids) = (state.hitboxes.write(), state.masks.write(), state.pixel_grids.write());
+        hitboxes.insert(name.to_string(), hitbox);
+        masks.insert(name.to_string(), mask);
+        grids.insert(name.to_string(), pixel_grid);
+        for (character, (hitbox, mask, pixel_grid)) in characters.iter().zip(scanned) {
+            hitboxes.insert(character.clone(), hitbox);
+            masks.insert(character.clone(), mask);
+            grids.insert(character.clone(), pixel_grid);
+        }
+        for character in gone {
+            hitboxes.remove(&character);
+            masks.remove(&character);
+            grids.remove(&character);
+        }
+    }
 
     // The target's picture, for the Studio's mask overlay and anything that
     // rescans it later. Refreshed in place (no new allocation each frame), and

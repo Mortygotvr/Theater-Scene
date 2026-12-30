@@ -6063,6 +6063,17 @@ impl StudioApp {
                                                 item.config.set_target(&current_target);
                                             }
 
+                                            // A Theater Puppet's Characters, each a target of its own, after it
+                                            for list in [&mut target_sources, &mut other_sources] {
+                                                let mut with: Vec<String> = Vec::new();
+                                                for name in list.drain(..) {
+                                                    let characters = crate::puppet_parts::characters_in(&name);
+                                                    with.push(name);
+                                                    with.extend(characters);
+                                                }
+                                                *list = with;
+                                            }
+
                                             // A Theater Puppet body part rides on the source's name
                                             // ("🎭 Theater Puppet:head"): the list shows the source,
                                             // the Part list next to it the part
@@ -6088,7 +6099,8 @@ impl StudioApp {
                                                 .show_ui(ui, |ui| {
                                                     // Designated target sources
                                                     for tgt_name in &target_sources {
-                                                        let label = format!("🎯 {}", tgt_name);
+                                                        // (a Puppet Character under its Puppet)
+                                                        let label = if crate::puppet_parts::host_of(tgt_name).is_some() { format!("🎯    ↳ {}", tgt_name) } else { format!("🎯 {}", tgt_name) };
                                                         let is_sel = current_target == *tgt_name;
                                                         if ui.selectable_label(is_sel, label).clicked() {
                                                             item.config.set_target(tgt_name.clone());
@@ -6100,7 +6112,7 @@ impl StudioApp {
                                                     if !other_sources.is_empty() {
                                                         ui.separator();
                                                         for src_name in &other_sources {
-                                                            let label = format!("🖼 {}", src_name);
+                                                            let label = if crate::puppet_parts::host_of(src_name).is_some() { format!("🖼    ↳ {}", src_name) } else { format!("🖼 {}", src_name) };
                                                             let is_sel = current_target == *src_name;
                                                             if ui.selectable_label(is_sel, label).clicked() {
                                                                 item.config.set_target(src_name.clone());
